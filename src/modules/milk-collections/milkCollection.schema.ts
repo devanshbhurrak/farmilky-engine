@@ -13,8 +13,8 @@ export const dailyQuerySchema = z.object({
 export const confirmSchema = z.object({
   actualQty: z.number().min(0),
   ratePerLiter: z.number().min(0),
-  fatContent: z.number().min(0).optional(),
-  snf: z.number().min(0).optional(),
+  fatContent: z.number().min(0).nullable().optional(),
+  snf: z.number().min(0).nullable().optional(),
   notes: z.string().optional(),
 });
 
