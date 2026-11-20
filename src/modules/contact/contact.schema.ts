@@ -13,6 +13,7 @@ export const updateStatusSchema = z.object({
 
 export const contactAdminListQuerySchema = z.object({
   status: z.enum(['unread', 'read', 'replied']).optional(),
+  search: z.string().max(120).optional(),
   page: z.string().optional(),
   limit: z.string().optional(),
 });

@@ -77,8 +77,12 @@ async function prepareItemsAndDecrementStock(
       if (Number(variant.stock) < item.quantity) {
         throw new AppError(`Insufficient stock for variant ${variant.label}`, 409);
       }
-      const resolved = await resolvePrice(tenantId, pricingUserId, item.variantId, t);
-      unitPrice = resolved.price;
+      if (item.price !== undefined) {
+        unitPrice = item.price;
+      } else {
+        const resolved = await resolvePrice(tenantId, pricingUserId, item.variantId, t);
+        unitPrice = resolved.price;
+      }
       variantLabel = variant.label;
       originalPrice = String(variant.price);
       unit = variant.unit;
@@ -91,10 +95,14 @@ async function prepareItemsAndDecrementStock(
         throw err;
       }
     } else {
-      if (product.basePrice === null || product.basePrice === undefined) {
-        throw new AppError(`Price not available for product ${product.name}`, 400);
+      if (item.price !== undefined) {
+        unitPrice = item.price;
+      } else {
+        if (product.basePrice === null || product.basePrice === undefined) {
+          throw new AppError(`Price not available for product ${product.name}`, 400);
+        }
+        unitPrice = Number(product.basePrice);
       }
-      unitPrice = Number(product.basePrice);
       if (Number(product.stock) < item.quantity) {
         throw new AppError(`Insufficient stock for product ${product.name}`, 409);
       }
@@ -103,6 +111,7 @@ async function prepareItemsAndDecrementStock(
         throw new AppError(`Insufficient stock for product ${product.name}`, 409);
       }
     }
+    unitPrice = round2(unitPrice);
     total += unitPrice * item.quantity;
     rows.push({
       productId: item.productId,
@@ -293,22 +302,24 @@ export async function recordDeliveryOutcome(
       );
       if (!next) throw new AppError('Order not found', 404);
       updated = next;
-      await transactionService.createTransaction(
-        {
-          tenantId,
-          partyType: 'customer',
-          partyId: order.userId,
-          txnType: 'order',
-          entryType: 'debit',
-          amount: Number(order.totalAmount),
-          effectiveDate,
-          referenceType: 'order',
-          referenceId: orderId,
-          description: `Order ${orderId}`,
-          createdById: actorId,
-        },
-        t,
-      );
+      if (Number(order.totalAmount) > 0) {
+        await transactionService.createTransaction(
+          {
+            tenantId,
+            partyType: 'customer',
+            partyId: order.userId,
+            txnType: 'order',
+            entryType: 'debit',
+            amount: Number(order.totalAmount),
+            effectiveDate,
+            referenceType: 'order',
+            referenceId: orderId,
+            description: `Order ${orderId}`,
+            createdById: actorId,
+          },
+          t,
+        );
+      }
     }
     return { order: updated, attempt };
   };
@@ -332,7 +343,7 @@ export async function createInstantDelivery(
         userId: input.userId,
         areaId,
         totalAmount: total.toFixed(2),
-        paymentStatus: 'pending',
+        paymentStatus: total > 0 ? 'pending' : 'paid',
         orderStatus: 'delivered',
         paymentMethod: input.paymentMethod ?? 'COD',
         billingMode: input.billingMode ?? 'pay_at_delivery',
@@ -351,22 +362,24 @@ export async function createInstantDelivery(
       { attemptDate: today, status: 'delivered', reason: 'Instant delivery', handledById: adminId },
       t,
     );
-    await transactionService.createTransaction(
-      {
-        tenantId,
-        partyType: 'customer',
-        partyId: input.userId,
-        txnType: 'order',
-        entryType: 'debit',
-        amount: total,
-        effectiveDate: today,
-        referenceType: 'order',
-        referenceId: order.id,
-        description: `Order ${order.id}`,
-        createdById: adminId,
-      },
-      t,
-    );
+    if (total > 0) {
+      await transactionService.createTransaction(
+        {
+          tenantId,
+          partyType: 'customer',
+          partyId: input.userId,
+          txnType: 'order',
+          entryType: 'debit',
+          amount: total,
+          effectiveDate: today,
+          referenceType: 'order',
+          referenceId: order.id,
+          description: `Order ${order.id}`,
+          createdById: adminId,
+        },
+        t,
+      );
+    }
     return { order, items, attempt };
   };
   if (tx) return run(tx);
@@ -419,22 +432,24 @@ export async function updateOrderAdmin(
             { attemptDate: toDateOnlyString(new Date()), status: 'delivered', handledById: actorId },
             t,
           );
-          await transactionService.createTransaction(
-            {
-              tenantId,
-              partyType: 'customer',
-              partyId: order.userId,
-              txnType: 'order',
-              entryType: 'debit',
-              amount: Number(order.totalAmount),
-              effectiveDate: toDateOnlyString(new Date()),
-              referenceType: 'order',
-              referenceId: orderId,
-              description: `Order ${orderId}`,
-              createdById: actorId,
-            },
-            t,
-          );
+          if (Number(order.totalAmount) > 0) {
+            await transactionService.createTransaction(
+              {
+                tenantId,
+                partyType: 'customer',
+                partyId: order.userId,
+                txnType: 'order',
+                entryType: 'debit',
+                amount: Number(order.totalAmount),
+                effectiveDate: toDateOnlyString(new Date()),
+                referenceType: 'order',
+                referenceId: orderId,
+                description: `Order ${orderId}`,
+                createdById: actorId,
+              },
+              t,
+            );
+          }
         }
       } else {
         patch.orderStatus = input.status;
@@ -485,16 +500,37 @@ export async function listUserOrders(
 
 export async function listAdminOrders(
   tenantId: string,
-  opts: { limit: number; offset: number; status?: AdminOrderListQuery['status']; search?: string },
+  opts: {
+    limit: number;
+    offset: number;
+    status?: AdminOrderListQuery['status'];
+    paymentStatus?: AdminOrderListQuery['paymentStatus'];
+    paymentMethod?: AdminOrderListQuery['paymentMethod'];
+    customerId?: AdminOrderListQuery['customerId'];
+    search?: string;
+    from?: string;
+    to?: string;
+    sortBy?: AdminOrderListQuery['sortBy'];
+    sortOrder?: AdminOrderListQuery['sortOrder'];
+  },
   dbOrTx: DBOrTx = db,
 ) {
   const status = opts.status as OrderStatus | undefined;
+  const filters = {
+    status,
+    paymentStatus: opts.paymentStatus,
+    paymentMethod: opts.paymentMethod,
+    customerId: opts.customerId,
+    search: opts.search,
+    from: opts.from,
+    to: opts.to,
+  };
   const items = await listOrdersAdmin(
     tenantId,
-    { limit: opts.limit, offset: opts.offset, status, search: opts.search },
+    { ...filters, limit: opts.limit, offset: opts.offset, sortBy: opts.sortBy, sortOrder: opts.sortOrder },
     dbOrTx,
   );
-  const total = await countOrdersAdmin(tenantId, { status, search: opts.search }, dbOrTx);
+  const total = await countOrdersAdmin(tenantId, filters, dbOrTx);
   return { items, total };
 }
 

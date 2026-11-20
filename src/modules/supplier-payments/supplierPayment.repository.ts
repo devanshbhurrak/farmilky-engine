@@ -1,6 +1,6 @@
 import { and, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
 import { db } from '../../shared/db/client.js';
-import { milkCollections, transactionSettlements, transactions } from '../../shared/db/schema/index.js';
+import { milkCollections, suppliers, transactionSettlements, transactions } from '../../shared/db/schema/index.js';
 import type { DBOrTx, DrizzleTx } from '../../shared/types/index.js';
 
 export async function insertSettlement(
@@ -27,7 +27,7 @@ export async function findSettlementsForTxn(settledTxnId: string, dbOrTx: DBOrTx
 export async function listSupplierHistoryTxns(
   tenantId: string,
   supplierId: string | undefined,
-  pagination: { limit: number; offset: number },
+  pagination: { limit: number; offset: number; fromDate?: string; toDate?: string },
   dbOrTx: DBOrTx = db,
 ) {
   const conds = [
@@ -37,9 +37,15 @@ export async function listSupplierHistoryTxns(
     eq(transactions.status, 'active'),
     inArray(transactions.txnType, ['supplier_payment', 'supplier_adjustment']),
   ];
+  if (pagination.fromDate) conds.push(gte(transactions.effectiveDate, pagination.fromDate));
+  if (pagination.toDate) conds.push(lte(transactions.effectiveDate, pagination.toDate));
   const rows = await (dbOrTx as typeof db)
-    .select()
+    .select({ txn: transactions, supplierName: suppliers.name })
     .from(transactions)
+    .leftJoin(
+      suppliers,
+      and(eq(suppliers.id, transactions.partyId), eq(suppliers.tenantId, tenantId)),
+    )
     .where(and(...conds))
     .orderBy(desc(transactions.effectiveDate), desc(transactions.createdAt))
     .limit(pagination.limit)

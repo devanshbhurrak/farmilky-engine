@@ -60,7 +60,11 @@ export async function getById(
 
 export async function listAdmin(tenantId: string, query: ComplaintListQuery, dbOrTx: DBOrTx = db) {
   const { page, limit, offset } = parsePagination(query);
-  const { rows, total } = await listAllComplaints(tenantId, { limit, offset, status: query.status }, dbOrTx);
+  const { rows, total } = await listAllComplaints(
+    tenantId,
+    { limit, offset, status: query.status, category: query.category, search: query.search },
+    dbOrTx,
+  );
   return { rows, meta: buildMeta(total, page, limit) };
 }
 

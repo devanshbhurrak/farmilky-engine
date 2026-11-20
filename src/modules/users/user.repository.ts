@@ -15,6 +15,7 @@ export interface AdminListFilters {
   isActive?: string | boolean;
   balance?: 'positive' | 'negative' | 'zero' | 'non_positive';
   unassigned?: string | boolean;
+  areaId?: string;
   search?: string;
   sortBy?: 'createdAt' | 'name' | 'accountBalance';
   sortOrder?: 'asc' | 'desc';
@@ -46,6 +47,10 @@ function buildUserWhere(tenantId: string, filters: AdminListFilters = {}) {
 
   if (filters.unassigned === true || filters.unassigned === 'true') {
     conds.push(isNull(users.assignedAreaId));
+  }
+
+  if (filters.areaId) {
+    conds.push(eq(users.assignedAreaId, filters.areaId));
   }
 
   if (filters.search && filters.search.trim() !== '') {
@@ -109,6 +114,49 @@ export async function updateUserById(
     .where(and(eq(users.id, id), eq(users.tenantId, tenantId), isNull(users.deletedAt)))
     .returning();
   return rows[0];
+}
+
+/**
+ * Tenant-wide customer balance aggregates (not limited to one page).
+ * Amounts are returned as numbers so the console can format them directly.
+ */
+export async function getCustomerBalanceSummary(
+  tenantId: string,
+  filters: { search?: string } = {},
+  dbOrTx: DBOrTx = db,
+) {
+  const conds = [
+    eq(users.tenantId, tenantId),
+    eq(users.role, 'customer'),
+    isNull(users.deletedAt),
+  ];
+  if (filters.search?.trim()) {
+    const q = `%${filters.search.trim()}%`;
+    conds.push(or(ilike(users.name, q), ilike(users.phone, q), ilike(users.email, q))!);
+  }
+  const [row] = await dbOrTx
+    .select({
+      totalCustomers: sql<number>`count(*)::int`,
+      debtorCount: sql<number>`(count(*) FILTER (WHERE ${users.accountBalance} > 0))::int`,
+      creditorCount: sql<number>`(count(*) FILTER (WHERE ${users.accountBalance} < 0))::int`,
+      settledCount: sql<number>`(count(*) FILTER (WHERE ${users.accountBalance} = 0))::int`,
+      totalDebt: sql<string>`COALESCE(SUM(CASE WHEN ${users.accountBalance} > 0 THEN ${users.accountBalance} ELSE 0 END), 0)`,
+      totalAdvances: sql<string>`COALESCE(SUM(CASE WHEN ${users.accountBalance} < 0 THEN -${users.accountBalance} ELSE 0 END), 0)`,
+      netBalance: sql<string>`COALESCE(SUM(${users.accountBalance}), 0)`,
+    })
+    .from(users)
+    .where(and(...conds));
+  const money = (v: string | number | null | undefined) =>
+    Math.round(((Number(v) || 0) + Number.EPSILON) * 100) / 100;
+  return {
+    totalCustomers: Number(row?.totalCustomers ?? 0),
+    debtorCount: Number(row?.debtorCount ?? 0),
+    creditorCount: Number(row?.creditorCount ?? 0),
+    settledCount: Number(row?.settledCount ?? 0),
+    totalDebt: money(row?.totalDebt),
+    totalAdvances: money(row?.totalAdvances),
+    netBalance: money(row?.netBalance),
+  };
 }
 
 export async function countUsers(

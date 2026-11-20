@@ -21,9 +21,11 @@ import { findActiveTransactionByRef } from '../transactions/transaction.reposito
 import {
   insertDelivery,
   insertDeliveryItems,
+  deleteDeliveryItems,
   findDeliveryById,
   findDeliveryByIdempotencyKey,
   findDeliveryByReference,
+  lockReferenceRow,
   updateDeliveryOptimistic,
   findDeliveryWithItems,
   linkOrderAttempt,
@@ -236,6 +238,13 @@ export async function recordDeliveryOutcome(
       }
     }
 
+    // ---- serialize concurrent outcomes for the same reference ----
+    // Prevents two simultaneous submissions from both seeing "no existing
+    // delivery" and creating duplicate charges/records.
+    if (input.referenceId && (input.type === 'subscription' || input.type === 'order')) {
+      await lockReferenceRow(tenantId, input.type, input.referenceId, t);
+    }
+
     // ---- resolve subscription / order context ----
     let sub: SubscriptionRow | null = null;
     let slotConfig: SlotConfig[] = [];
@@ -373,16 +382,28 @@ export async function recordDeliveryOutcome(
 
     if (input.pricePerPacket == null) input.pricePerPacket = resolvedPrice;
     let finalQty = 0;
+    let finalAmount = 0;
     if (input.items && input.items.length > 0) {
+      // Caller supplied per-item outcomes: charge the sum of delivered lines.
       finalQty = rows.reduce((acc, r) => acc + (r.deliveredQuantity ?? (input.status === 'delivered' ? r.quantity : 0)), 0);
+      finalAmount = round2(rows.reduce((acc, r) => acc + r.amount, 0));
+    } else if (input.type === 'order' && rows.length > 0) {
+      // Order lines were resolved from the order itself. Charge for what was
+      // actually delivered instead of zero (scheduledQuantity is not set for
+      // order deliveries). Partial orders are charged pro-rata.
+      const orderedQty = rows.reduce((acc, r) => acc + r.quantity, 0);
+      finalQty = chargeableQty(input.status, num(input.scheduledQuantity ?? orderedQty), input.actualQuantity);
+      const orderedAmount = round2(rows.reduce((acc, r) => acc + r.amount, 0));
+      finalAmount = orderedQty > 0 ? round2((orderedAmount * finalQty) / orderedQty) : 0;
     } else {
       finalQty = chargeableQty(input.status, num(input.scheduledQuantity ?? scheduledQty), input.actualQuantity);
+      finalAmount = round2(finalQty * resolvedPrice);
     }
-    // For multi-item deliveries (or single item), sum the amounts accurately
-    const calculatedRowsTotal = rows.reduce((acc, r) => acc + r.amount, 0);
-    const finalAmount = rows.length > 1
-      ? round2(calculatedRowsTotal)
-      : round2(finalQty * resolvedPrice);
+    if (rows.length === 1 && (!input.items || input.items.length === 0)) {
+      // Keep the single stored item line consistent with the ledger for partials.
+      rows[0].amount = finalAmount;
+      rows[0].deliveredQuantity = finalQty;
+    }
     if (input.scheduledQuantity == null) input.scheduledQuantity = finalQty || scheduledQty;
 
     // ---- re-record: reverse old ledger + stock ----
@@ -395,7 +416,14 @@ export async function recordDeliveryOutcome(
         previousTxnId = linked.id;
         ledgerChanged = true;
       }
-      await restoreStock(tenantId, sub?.variantId ?? null, sub?.productId ?? null, num(existing.actualQuantity ?? 0), t);
+      const previous = await findDeliveryWithItems(tenantId, existing.id, t);
+      await restoreStockForExistingDelivery(
+        tenantId,
+        existing,
+        previous?.items ?? [],
+        sub,
+        t,
+      );
     }
 
     // ---- insert / update delivery record ----
@@ -466,53 +494,73 @@ export async function recordDeliveryOutcome(
       failureReason: r.failureReason ?? null,
       failureNotes: r.failureNotes ?? null,
     }));
+    if (existing) {
+      await deleteDeliveryItems(delivery.id, t);
+    }
     if (deliveryItemsRows.length > 0) await insertDeliveryItems(delivery.id, deliveryItemsRows, t);
 
     // ---- financial: debit customer ----
     let transactionId: string | null = null;
-    if (chargeable && finalAmount > 0) {
-      const txn = await transactionService.createTransaction(
-        {
-          tenantId,
-          partyType: 'customer',
-          partyId: input.customerId,
-          txnType: 'delivery',
-          entryType: 'debit',
-          amount: finalAmount,
-          effectiveDate: input.deliveryDate,
-          referenceType: 'delivery',
-          referenceId: delivery.id,
-          paymentMethod: null,
-          description: `${input.type} delivery ${input.deliveryDate}`,
-          notes: input.notes ?? null,
-          createdById: actorId,
-          items: deliveryItemsRows.map((r, i) => ({
-            description: r.productName,
-            productId: r.productId ?? undefined,
-            productName: r.productName,
-            variantLabel: r.variantLabel ?? undefined,
-            quantity: num(r.quantity),
-            unit: r.unit ?? undefined,
-            rate: num(r.unitPrice),
-            amount: num(r.amount),
+    if (chargeable) {
+      if (finalAmount > 0) {
+        const txn = await transactionService.createTransaction(
+          {
+            tenantId,
+            partyType: 'customer',
+            partyId: input.customerId,
+            txnType: 'delivery',
+            entryType: 'debit',
+            amount: finalAmount,
+            effectiveDate: input.deliveryDate,
             referenceType: 'delivery',
             referenceId: delivery.id,
-            sortOrder: i,
-          })),
-        },
-        t,
-      );
-      transactionId = txn.id;
-      if (previousTxnId) {
-        await t
-          .update(transactions)
-          .set({ correctsTxnId: txn.id, updatedAt: new Date() })
-          .where(and(eq(transactions.id, previousTxnId), eq(transactions.tenantId, tenantId)));
+            paymentMethod: null,
+            description: `${input.type} delivery ${input.deliveryDate}`,
+            notes: input.notes ?? null,
+            createdById: actorId,
+            items: deliveryItemsRows.map((r, i) => ({
+              description: r.productName,
+              productId: r.productId ?? undefined,
+              productName: r.productName,
+              variantLabel: r.variantLabel ?? undefined,
+              quantity: num(r.quantity),
+              unit: r.unit ?? undefined,
+              rate: num(r.unitPrice),
+              amount: num(r.amount),
+              referenceType: 'delivery',
+              referenceId: delivery.id,
+              sortOrder: i,
+            })),
+          },
+          t,
+        );
+        transactionId = txn.id;
+        if (previousTxnId) {
+          await t
+            .update(transactions)
+            .set({ correctsTxnId: txn.id, updatedAt: new Date() })
+            .where(and(eq(transactions.id, previousTxnId), eq(transactions.tenantId, tenantId)));
+        }
+        ledgerChanged = true;
       }
-      ledgerChanged = true;
 
       // ---- stock ----
-      await decrementStock(tenantId, sub?.variantId ?? null, sub?.productId ?? null, finalQty, t);
+      // Order stock is reserved at order placement, so it must not be taken
+      // again here. Ad-hoc items and subscription deliveries decrement now.
+      if (input.type !== 'order') {
+        if (input.items && input.items.length > 0 && rows.length > 0) {
+          for (const r of rows) {
+            await decrementItemStock(
+              tenantId,
+              { productId: r.productId, variantId: r.variantId },
+              num(r.deliveredQuantity),
+              t,
+            );
+          }
+        } else if (input.type === 'subscription') {
+          await decrementStock(tenantId, sub?.variantId ?? null, sub?.productId ?? null, finalQty, t);
+        }
+      }
 
       // ---- order completion ----
       if (input.type === 'order' && orderId) {
@@ -524,16 +572,42 @@ export async function recordDeliveryOutcome(
       }
 
       // ---- subscription schedule advancement ----
+      // Only advance the subscription's nextDeliveryDate if ALL scheduled slots for this
+      // subscription on this date have been handled (delivered, partial, failed, skipped, etc.)
       if (input.type === 'subscription' && sub && input.deliveryDate) {
         const today = toDateOnlyString(istToday());
         if (input.deliveryDate >= today) {
-          const holidays = await getHolidayDateSet(tenantId, t);
-          const next = toDateOnlyString(advanceToNextDue(sub, addDays(input.deliveryDate, 1), holidays));
-          await updateSubscriptionRow(tenantId, sub.id, { nextDeliveryDate: next }, t);
+          let canAdvance = true;
+          if (slotConfig.length > 1) {
+            const currentSlot = input.deliverySlot ?? (slotConfig.length === 1 ? slotConfig[0].slot : null);
+            const otherSlots = slotConfig.filter((sc) => sc.slot !== currentSlot);
+            for (const osc of otherSlots) {
+              const otherDel = await findDeliveryByReference(tenantId, 'subscription', sub.id, input.deliveryDate, osc.slot, t);
+              if (!otherDel || otherDel.status === 'pending') {
+                canAdvance = false;
+                break;
+              }
+            }
+          }
+          if (canAdvance) {
+            const holidays = await getHolidayDateSet(tenantId, t);
+            const next = toDateOnlyString(advanceToNextDue(sub, addDays(input.deliveryDate, 1), holidays));
+            await updateSubscriptionRow(tenantId, sub.id, { nextDeliveryDate: next }, t);
+          }
         }
       }
       // ---- delivery-time payment & targeted settlement ----
-      if (input.paymentReceived && input.paymentReceived.amount > 0) {
+      if (finalAmount > 0 && input.paymentReceived && input.paymentReceived.amount > 0) {
+        // Re-recording a paid delivery must not collect the same money twice.
+        const existingPayments = await findActiveCreditTransactionsForDelivery(
+          tenantId,
+          'delivery',
+          delivery.id,
+          t,
+        );
+        if (existingPayments.length > 0) {
+          throw new AppError('A payment is already recorded for this delivery', 409);
+        }
         const payAmount = round2(num(input.paymentReceived.amount));
         const paymentTxn = await transactionService.createTransaction(
           {
@@ -555,8 +629,11 @@ export async function recordDeliveryOutcome(
           t,
         );
 
+        if (!transactionId) {
+          throw new AppError('Delivery debit transaction is missing; cannot allocate payment', 500);
+        }
         const { settlementService } = await import('../transactions/settlement.service.js');
-        await settlementService.allocateTargeted(tenantId, paymentTxn.id, txn.id, payAmount, t);
+        await settlementService.allocateTargeted(tenantId, paymentTxn.id, transactionId, payAmount, t);
 
         const initialStatus = payAmount >= finalAmount ? 'paid' : 'partially_paid';
         await updateDeliveryOptimistic(
@@ -600,11 +677,17 @@ export async function correctDelivery(
     }
 
     const oldChargeable = CHARGEABLE[existing.status as DeliveryStatus];
+    const existingFull = await findDeliveryWithItems(tenantId, deliveryId, t);
+    const existingItems = (existingFull?.items ?? []) as StoredDeliveryItem[];
+    const linkedSub =
+      existing.type === 'subscription' && existing.referenceId
+        ? await findSubscriptionById(tenantId, existing.referenceId, t)
+        : null;
     if (oldChargeable) {
       const linked = await findActiveTransactionByRef(tenantId, 'delivery', deliveryId, t, 'debit');
       if (linked) {
         await transactionService.voidTransaction(linked.id, tenantId, 'Delivery corrected', actorId, t);
-        await restoreStock(tenantId, null, null, num(existing.actualQuantity ?? 0), t);
+        await restoreStockForExistingDelivery(tenantId, existing, existingItems, linkedSub, t);
       }
     }
 
@@ -633,26 +716,28 @@ export async function correctDelivery(
     if (!updated) throw new AppError('Delivery not found', 404);
 
     let transactionId: string | null = null;
-    if (CHARGEABLE[newStatus] && amount > 0) {
-      const txn = await transactionService.createTransaction(
-        {
-          tenantId,
-          partyType: 'customer',
-          partyId: existing.customerId,
-          txnType: 'delivery',
-          entryType: 'debit',
-          amount,
-          effectiveDate: existing.deliveryDate,
-          referenceType: 'delivery',
-          referenceId: deliveryId,
-          description: `Corrected delivery ${existing.deliveryDate}`,
-          notes: input.notes ?? null,
-          createdById: actorId,
-        },
-        t,
-      );
-      transactionId = txn.id;
-      await decrementStock(tenantId, null, null, qty, t);
+    if (CHARGEABLE[newStatus]) {
+      if (amount > 0) {
+        const txn = await transactionService.createTransaction(
+          {
+            tenantId,
+            partyType: 'customer',
+            partyId: existing.customerId,
+            txnType: 'delivery',
+            entryType: 'debit',
+            amount,
+            effectiveDate: existing.deliveryDate,
+            referenceType: 'delivery',
+            referenceId: deliveryId,
+            description: `Corrected delivery ${existing.deliveryDate}`,
+            notes: input.notes ?? null,
+            createdById: actorId,
+          },
+          t,
+        );
+        transactionId = txn.id;
+      }
+      await decrementCorrectedStock(tenantId, existing, existingItems, linkedSub, qty, t);
     }
 
     const found = await findDeliveryWithItems(tenantId, deliveryId, t);
@@ -900,6 +985,114 @@ async function decrementStock(
       // Stock check disabled on delivery: log warning instead of failing delivery outcome
       logger.warn({ tenantId, productId, qty }, 'Insufficient stock for product on delivery — skipping stock decrement');
     }
+  }
+}
+
+interface StockItemRef {
+  productId: string | null;
+  variantId: string | null;
+}
+
+interface StoredDeliveryItem extends StockItemRef {
+  quantity: string;
+  deliveredQuantity: string | null;
+}
+
+async function incrementItemStock(
+  tenantId: string,
+  item: StockItemRef,
+  qty: number,
+  t: DrizzleTx,
+): Promise<void> {
+  if (!(qty > 0)) return;
+  if (item.variantId) {
+    await incrementVariantStock(tenantId, item.variantId, qty, t);
+  } else if (item.productId) {
+    // Product may have been deleted; nothing to restore in that case.
+    await incrementProductStockRow(tenantId, item.productId, qty, t);
+  }
+}
+
+async function decrementItemStock(
+  tenantId: string,
+  item: StockItemRef,
+  qty: number,
+  t: DrizzleTx,
+): Promise<void> {
+  if (!(qty > 0)) return;
+  if (item.variantId) {
+    try {
+      await decrementVariantStock(tenantId, item.variantId, qty, t);
+    } catch (err) {
+      if (err instanceof AppError && err.status === 409) {
+        logger.warn(
+          { tenantId, variantId: item.variantId, qty },
+          'Insufficient stock for variant on delivery — skipping stock decrement',
+        );
+        return;
+      }
+      throw err;
+    }
+  } else if (item.productId) {
+    const updated = await decrementProductStockRow(tenantId, item.productId, qty, t);
+    if ((updated as unknown[]).length === 0) {
+      logger.warn(
+        { tenantId, productId: item.productId, qty },
+        'Insufficient stock for product on delivery — skipping stock decrement',
+      );
+    }
+  }
+}
+
+/**
+ * Return stock for a previously charged delivery. Orders reserve stock at
+ * placement, so they are never restored here. Item rows are used when present
+ * (ad-hoc/multi-item deliveries); otherwise the subscription product is used.
+ */
+async function restoreStockForExistingDelivery(
+  tenantId: string,
+  delivery: { type: string; actualQuantity: string | null },
+  items: StoredDeliveryItem[],
+  sub: SubscriptionRow | null,
+  t: DrizzleTx,
+): Promise<void> {
+  if (delivery.type === 'order') return;
+  if (items.length > 0) {
+    for (const it of items) {
+      const qty = num(it.deliveredQuantity) > 0 ? num(it.deliveredQuantity) : num(it.quantity);
+      await incrementItemStock(tenantId, it, qty, t);
+    }
+    return;
+  }
+  if (delivery.type === 'subscription') {
+    await restoreStock(
+      tenantId,
+      sub?.variantId ?? null,
+      sub?.productId ?? null,
+      num(delivery.actualQuantity ?? 0),
+      t,
+    );
+  }
+}
+
+/** Take stock for a corrected delivery (mirrors restoreStockForExistingDelivery). */
+async function decrementCorrectedStock(
+  tenantId: string,
+  delivery: { type: string },
+  items: StoredDeliveryItem[],
+  sub: SubscriptionRow | null,
+  qty: number,
+  t: DrizzleTx,
+): Promise<void> {
+  if (delivery.type === 'order') return;
+  if (items.length === 1) {
+    await decrementItemStock(tenantId, items[0]!, qty, t);
+  } else if (items.length > 1) {
+    for (const it of items) {
+      await decrementItemStock(tenantId, it, num(it.quantity), t);
+    }
+  } else if (delivery.type === 'subscription') {
+    await decrementStock(tenantId, sub?.variantId ?? null, sub?.productId ?? null, qty, t);
   }
 }
 

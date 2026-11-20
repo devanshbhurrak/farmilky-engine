@@ -83,7 +83,14 @@ export const adminListOrdersController = async (c: Context) => {
     limit,
     offset,
     status: query.status,
+    paymentStatus: query.paymentStatus,
+    paymentMethod: query.paymentMethod,
+    customerId: query.customerId,
     search: query.search,
+    from: query.from,
+    to: query.to,
+    sortBy: query.sortBy,
+    sortOrder: query.sortOrder,
   });
   return paginated(c, items, buildMeta(total, page, limit));
 };

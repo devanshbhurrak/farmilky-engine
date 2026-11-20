@@ -111,7 +111,7 @@ export async function myReturns(tenantId: string, userId: string, query: ReturnL
 
 export async function listAdmin(tenantId: string, query: ReturnListQuery, dbOrTx: DBOrTx = db) {
   const { page, limit, offset } = parsePagination(query);
-  const { rows, total } = await listAllReturns(tenantId, { limit, offset, status: query.status }, dbOrTx);
+  const { rows, total } = await listAllReturns(tenantId, { limit, offset, status: query.status, search: query.search }, dbOrTx);
   return { rows, meta: buildMeta(total, page, limit) };
 }
 

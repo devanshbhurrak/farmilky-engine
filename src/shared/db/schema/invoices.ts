@@ -40,6 +40,7 @@ export const invoices = pgTable(
     orderCredits: numeric('order_credits', { precision: 12, scale: 2 }).notNull().default('0'),
     totalPayments: numeric('total_payments', { precision: 12, scale: 2 }).notNull().default('0'),
     totalAdjustments: numeric('total_adjustments', { precision: 12, scale: 2 }).notNull().default('0'),
+    totalRefunds: numeric('total_refunds', { precision: 12, scale: 2 }).notNull().default('0'),
     netAmountDue: numeric('net_amount_due', { precision: 12, scale: 2 }).notNull().default('0'),
     status: invoiceStatusEnum('status').notNull().default('draft'),
     isEarlyBilling: boolean('is_early_billing').notNull().default(false),

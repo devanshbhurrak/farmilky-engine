@@ -80,6 +80,11 @@ export async function updatePayment(
   let syncUserId: string | null = null;
   let syncDate: string | undefined;
   const run = async (t: DrizzleTx) => {
+    const original = await findPaymentById(paymentTxnId, tenantId, t);
+    if (!original) throw new AppError('Payment transaction not found', 404);
+    if (original.txnType !== 'payment') {
+      throw new AppError('Only payment transactions can be edited here', 400);
+    }
     const patch: Partial<CreateTxnParams> = {};
     if (input.amount !== undefined) patch.amount = input.amount;
     if (input.description !== undefined) patch.description = input.description;
@@ -98,6 +103,10 @@ export async function updatePayment(
       adminId,
       t,
     );
+    // editTransaction voids the original (reversing its settlements) and
+    // creates a replacement. Re-apply FIFO so open debits stay reconciled
+    // with the edited payment instead of silently becoming unpaid.
+    await settlementService.allocateFifo(tenantId, updated.id, t);
     syncUserId = updated.partyId;
     syncDate = updated.effectiveDate;
     return updated;
@@ -119,6 +128,9 @@ export async function deletePayment(
   const run = async (t: DrizzleTx) => {
     const original = await findPaymentById(paymentTxnId, tenantId, t);
     if (!original) throw new AppError('Payment transaction not found', 404);
+    if (original.txnType !== 'payment') {
+      throw new AppError('Only payment transactions can be deleted here', 400);
+    }
     const result = await transactionService.deleteTransaction(
       paymentTxnId,
       tenantId,
@@ -148,6 +160,9 @@ export async function reconcilePayment(
   const run = async (t: DrizzleTx) => {
     const original = await findPaymentById(paymentTxnId, tenantId, t);
     if (!original) throw new AppError('Payment transaction not found', 404);
+    if (original.txnType !== 'payment') {
+      throw new AppError('Only payment transactions can be reconciled', 400);
+    }
     if (original.status !== 'active') throw new AppError('Only active payments can be reconciled', 400);
     if (original.reconciled) return original;
     const updated = await updateTransaction(

@@ -49,8 +49,9 @@ export const adminCreateUserSchema = z.object({
   email: z.string().email().optional(),
   password: passwordSchema,
   role: roleEnum,
+  isActive: z.boolean().optional(),
   assignedAreaId: z.string().uuid().optional(),
-  deliverySequence: z.number().int().optional(),
+  deliverySequence: z.number().int().min(0).optional(),
   address: userAddressSchema.optional(),
 });
 
@@ -64,7 +65,7 @@ export const adminUpdateUserSchema = z.object({
   role: roleEnum.optional(),
   isActive: z.boolean().optional(),
   assignedAreaId: z.string().uuid().optional().nullable(),
-  deliverySequence: z.number().int().optional().nullable(),
+  deliverySequence: z.number().int().min(0).optional().nullable(),
   preferredTimeSlot: z.enum(['morning', 'evening', 'anytime']).optional().nullable(),
   defaultDeliveryNotes: z.string().optional().nullable(),
   profilePicUrl: z.string().optional().nullable(),
@@ -75,7 +76,7 @@ export type AdminUpdateUserInput = z.infer<typeof adminUpdateUserSchema>;
 
 export const deliveryConfigSchema = z.object({
   assignedAreaId: z.string().uuid().nullable(),
-  deliverySequence: z.number().int().nullable(),
+  deliverySequence: z.number().int().min(0).nullable(),
 });
 
 export type DeliveryConfigInput = z.infer<typeof deliveryConfigSchema>;
@@ -87,12 +88,19 @@ export const adminListQuerySchema = z.object({
   isActive: z.string().optional(),
   balance: z.enum(['positive', 'negative', 'zero', 'non_positive']).optional(),
   unassigned: z.string().optional(),
+  areaId: z.string().uuid().optional(),
   search: z.string().optional(),
   sortBy: z.enum(['createdAt', 'name', 'accountBalance']).optional(),
   sortOrder: z.enum(['asc', 'desc']).optional(),
 });
 
 export type AdminListQuery = z.infer<typeof adminListQuerySchema>;
+
+export const adminBalanceSummaryQuerySchema = z.object({
+  search: z.string().max(120).optional(),
+});
+
+export type AdminBalanceSummaryQuery = z.infer<typeof adminBalanceSummaryQuerySchema>;
 
 export const userIdParamSchema = z.object({
   id: z.string().uuid(),

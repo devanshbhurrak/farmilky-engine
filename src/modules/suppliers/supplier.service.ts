@@ -2,11 +2,14 @@ import { db } from '../../shared/db/client.js';
 import { withTransaction } from '../../shared/db/transaction.js';
 import { AppError } from '../../shared/middleware/errorHandler.js';
 import type { DBOrTx, DrizzleTx } from '../../shared/types/index.js';
-import { istToday, toDateOnlyString } from '../../shared/utils/dateUtils.js';
+import { istToday, round2, toDateOnlyString } from '../../shared/utils/dateUtils.js';
 import { buildMeta, parsePagination } from '../../shared/utils/pagination.js';
 import { findActiveByParty } from '../transactions/transaction.repository.js';
 import { transactionService } from '../transactions/transaction.service.js';
-import { listConfirmedUnsettled as listUnsettledCollections } from '../milk-collections/milkCollection.repository.js';
+import {
+  listConfirmedUnsettled as listUnsettledCollections,
+  unsettledRemaining,
+} from '../milk-collections/milkCollection.repository.js';
 import {
   countConfirmedUnsettled,
   findSupplierById,
@@ -15,6 +18,7 @@ import {
   insertSupplier,
   listSuppliers,
   softDeleteSupplierRow,
+  sumSupplierPayments,
   updateSupplierRow,
 } from './supplier.repository.js';
 import type {
@@ -25,10 +29,18 @@ import type {
   UpdateSupplierInput,
 } from './supplier.schema.js';
 
-async function computeSupplierOutstanding(tenantId: string, supplierId: string, dbOrTx: DBOrTx = db) {
-  const unsettled = await listUnsettledCollections(tenantId, supplierId, dbOrTx);
-  const outstandingAmount = unsettled.reduce((sum, item) => sum + Number(item.txnAmount), 0);
-  return { outstandingAmount, collectionCount: unsettled.length };
+/**
+ * Supplier financials derived from the ledger:
+ * - outstandingAmount: unpaid remainder of confirmed milk collections
+ * - totalPaid: actual cash paid to the supplier (net of reversals)
+ */
+async function computeSupplierFinance(tenantId: string, supplierId: string, dbOrTx: DBOrTx = db) {
+  const [unsettled, paid] = await Promise.all([
+    listUnsettledCollections(tenantId, supplierId, dbOrTx),
+    sumSupplierPayments(tenantId, supplierId, dbOrTx),
+  ]);
+  const outstandingAmount = round2(unsettled.reduce((sum, item) => sum + unsettledRemaining(item), 0));
+  return { outstandingAmount, collectionCount: unsettled.length, totalPaid: round2(paid) };
 }
 
 function toCollectionSessions(supplier: { morningSession: boolean; eveningSession: boolean }): string[] {
@@ -67,11 +79,10 @@ export async function getSupplier(tenantId: string, supplierId: string, dbOrTx: 
   const supplier = await findSupplierById(tenantId, supplierId, dbOrTx);
   if (!supplier) throw new AppError('Supplier not found', 404);
   
-  // Compute outstanding amount from unsettled collections
-  const { outstandingAmount } = await computeSupplierOutstanding(tenantId, supplierId, dbOrTx);
+  // Compute outstanding amount and cash paid from the ledger
+  const { outstandingAmount, totalPaid } = await computeSupplierFinance(tenantId, supplierId, dbOrTx);
   const balance = Number(supplier.balance ?? 0);
-  const totalPaid = Math.max(0, -balance + outstandingAmount);
-  
+
   return {
     ...supplier,
     balance: balance,
@@ -83,14 +94,17 @@ export async function getSupplier(tenantId: string, supplierId: string, dbOrTx: 
 
 export async function listSuppliersService(tenantId: string, query: SupplierListQuery, dbOrTx: DBOrTx = db) {
   const { page, limit, offset } = parsePagination(query);
-  const { rows, total } = await listSuppliers(tenantId, { limit, offset }, dbOrTx);
+  const { rows, total } = await listSuppliers(
+    tenantId,
+    { limit, offset, search: query.search, status: query.status },
+    dbOrTx,
+  );
   
   // Enrich each supplier with computed fields
   const enrichedRows = await Promise.all(
     rows.map(async (supplier) => {
-      const { outstandingAmount } = await computeSupplierOutstanding(tenantId, supplier.id, dbOrTx);
+      const { outstandingAmount, totalPaid } = await computeSupplierFinance(tenantId, supplier.id, dbOrTx);
       const balance = Number(supplier.balance ?? 0);
-      const totalPaid = Math.max(0, -balance + outstandingAmount);
       return {
         ...supplier,
         balance,
@@ -122,9 +136,8 @@ export async function updateSupplier(
     if (!updated) throw new AppError('Supplier not found', 404);
     
     // Return enriched supplier with computed fields
-    const { outstandingAmount } = await computeSupplierOutstanding(tenantId, supplierId, t);
+    const { outstandingAmount, totalPaid } = await computeSupplierFinance(tenantId, supplierId, t);
     const balance = Number(updated.balance ?? 0);
-    const totalPaid = Math.max(0, -balance + outstandingAmount);
     return {
       ...updated,
       balance,
@@ -163,9 +176,8 @@ export async function setSupplierStatus(
     if (!updated) throw new AppError('Supplier not found', 404);
     
     // Compute enriched supplier data
-    const { outstandingAmount } = await computeSupplierOutstanding(tenantId, supplierId, t);
+    const { outstandingAmount, totalPaid } = await computeSupplierFinance(tenantId, supplierId, t);
     const balance = Number(updated.balance ?? 0);
-    const totalPaid = Math.max(0, -balance + outstandingAmount);
     const enrichedSupplier = {
       ...updated,
       balance,

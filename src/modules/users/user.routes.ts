@@ -7,7 +7,9 @@ import { validateBody, validateParams, validateQuery } from '../../shared/middle
 import {
   createAdminUser,
   createUserAdjustment,
+  deleteAdminUser,
   getAdminUser,
+  getBalanceSummary,
   getProfile,
   listAdminUsers,
   login,
@@ -19,6 +21,7 @@ import {
   updateProfile,
 } from './user.controller.js';
 import {
+  adminBalanceSummaryQuerySchema,
   adminCreateUserSchema,
   adminListQuerySchema,
   adminUpdateUserSchema,
@@ -50,6 +53,15 @@ userRoutes.post(
   validateBody(adminCreateUserSchema),
   createAdminUser,
 );
+// Registered before '/admin/:id' so the static path is not parsed as a UUID.
+userRoutes.get(
+  '/admin/balance-summary',
+  auth,
+  tenant,
+  adminOnly,
+  validateQuery(adminBalanceSummaryQuerySchema),
+  getBalanceSummary,
+);
 userRoutes.get('/admin/:id', auth, tenant, adminOnly, validateParams(userIdParamSchema), getAdminUser);
 userRoutes.put(
   '/admin/:id',
@@ -59,6 +71,14 @@ userRoutes.put(
   validateParams(userIdParamSchema),
   validateBody(adminUpdateUserSchema),
   updateAdminUser,
+);
+userRoutes.delete(
+  '/admin/:id',
+  auth,
+  tenant,
+  adminOnly,
+  validateParams(userIdParamSchema),
+  deleteAdminUser,
 );
 userRoutes.put(
   '/admin/:id/delivery-config',

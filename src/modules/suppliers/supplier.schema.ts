@@ -72,6 +72,9 @@ export const supplierAdjustmentParamSchema = z.object({
 export const supplierListQuerySchema = z.object({
   page: z.string().optional(),
   limit: z.string().optional(),
+  search: z.string().max(120).optional(),
+  status: z.enum(['all', 'active', 'inactive']).optional(),
+  balance: z.enum(['all', 'due', 'clear']).optional(),
 });
 
 export const supplierPassbookQuerySchema = z.object({

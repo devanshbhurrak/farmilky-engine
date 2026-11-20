@@ -23,8 +23,10 @@ import { decrementVariantStock, resolvePrice } from '../products/product.service
 import { decrementProductStockRow, findOrderItemsForBoard, incrementProductStockRow, type Order } from '../orders/order.repository.js';
 import { getTenantSettings } from '../tenants/tenant.settings.js';
 import { transactionService } from '../transactions/transaction.service.js';
+import { sumActiveByParty } from '../transactions/transaction.repository.js';
 import {
   findDeliveryLedgerForDate,
+  findDeliveryItemsByDeliveryIds,
   insertDeliveryIfAbsent,
 } from '../deliveries/delivery.repository.js';
 import type { Subscription, SubscriptionDelivery, UserAddress } from '../../shared/db/schema/index.js';
@@ -1492,7 +1494,9 @@ export async function listMySubscriptions(
   userId: string,
   dbOrTx: DBOrTx = db,
 ) {
-  return listSubscriptionsByUser(tenantId, userId, dbOrTx);
+  const subs = await listSubscriptionsByUser(tenantId, userId, dbOrTx);
+  const pendingAmount = await sumActiveByParty(tenantId, 'customer', userId, dbOrTx);
+  return subs.map((s) => ({ ...s, pendingAmount }));
 }
 
 export async function getSubscriptionById(
@@ -1508,7 +1512,9 @@ export async function getSubscriptionById(
     listDeliveriesBySubscription(tenantId, subscriptionId, dbOrTx),
     listSubscriptionChanges(tenantId, subscriptionId, dbOrTx),
   ]);
-  return { ...sub, slots, deliveries, changes };
+  // Compute pending amount (customer outstanding balance)
+  const pendingAmount = await sumActiveByParty(tenantId, 'customer', sub.userId, dbOrTx);
+  return { ...sub, slots, deliveries, changes, pendingAmount };
 }
 
 export async function assertSubscriptionAccess(
@@ -1542,7 +1548,25 @@ export async function listSubscriptionsAdminService(
     listSubscriptionsAdmin(tenantId, filters, pagination, dbOrTx),
     countSubscriptionsAdmin(tenantId, filters, dbOrTx),
   ]);
-  return { items, total };
+  // Compute pending amounts (customer outstanding balances) for all subscriptions
+  const userIds = [...new Set(items.map((item) => item.subscription.userId))];
+  const pendingAmounts = new Map<string, number>();
+  if (userIds.length > 0) {
+    await Promise.all(
+      userIds.map(async (userId) => {
+        const balance = await sumActiveByParty(tenantId, 'customer', userId, dbOrTx);
+        pendingAmounts.set(userId, balance);
+      }),
+    );
+  }
+  const itemsWithPending = items.map((item) => ({
+    ...item.subscription,
+    customerName: item.customerName,
+    customerPhone: item.customerPhone,
+    customerEmail: item.customerEmail,
+    pendingAmount: pendingAmounts.get(item.subscription.userId) ?? 0,
+  }));
+  return { items: itemsWithPending, total };
 }
 
 export async function getTodaySupply(
@@ -1892,9 +1916,23 @@ async function buildBoardEntries(
     deliveryBySub.set(d.subscriptionId, arr);
   }
   const ledgerByKey = new Map<string, DeliveryLedgerRow>();
+  const ledgerDeliveryIds: string[] = [];
   for (const row of ledger) {
     const key = ledgerKey(row.referenceId, row.deliverySlot);
-    if (key) ledgerByKey.set(key, row);
+    if (key) {
+      ledgerByKey.set(key, row);
+      ledgerDeliveryIds.push(row.id);
+    }
+  }
+
+  const storedDeliveryItems = ledgerDeliveryIds.length
+    ? await findDeliveryItemsByDeliveryIds(ledgerDeliveryIds, dbOrTx)
+    : [];
+  const itemsByDeliveryId = new Map<string, typeof storedDeliveryItems>();
+  for (const it of storedDeliveryItems) {
+    const arr = itemsByDeliveryId.get(it.deliveryId) ?? [];
+    arr.push(it);
+    itemsByDeliveryId.set(it.deliveryId, arr);
   }
 
   const entries: BoardEntry[] = [];
@@ -1956,23 +1994,36 @@ async function buildBoardEntries(
             : null,
         canRecordOutcome: deliveryStatus === 'pending',
         sequence: u?.deliverySequence ?? null,
-        items: [
-          {
-            productId: s.productId,
-            variantId: s.variantId ?? null,
-            productName: prod ? (s.variantLabel ? `${prod.name} (${s.variantLabel})` : prod.name) : s.variantLabel ?? '—',
-            variantLabel: s.variantLabel ?? null,
-            unit: s.variantUnit ?? prod?.unit ?? null,
-            quantity: scheduledQty,
-            deliveredQuantity: actualQty ?? (deliveryStatus === 'delivered' ? scheduledQty : 0),
-            unitPrice: num(s.pricePerPacket),
-            itemStatus: deliveryStatus,
-          },
-        ],
+        items: ledgerEntry && itemsByDeliveryId.has(ledgerEntry.id) && itemsByDeliveryId.get(ledgerEntry.id)!.length > 0
+          ? itemsByDeliveryId.get(ledgerEntry.id)!.map((di) => ({
+              productId: di.productId ?? s.productId,
+              variantId: di.variantId ?? s.variantId ?? null,
+              productName: di.productName ?? (prod ? (s.variantLabel ? `${prod.name} (${s.variantLabel})` : prod.name) : s.variantLabel ?? "—"),
+              variantLabel: di.variantLabel ?? s.variantLabel ?? null,
+              unit: di.unit ?? s.variantUnit ?? prod?.unit ?? null,
+              quantity: num(di.quantity),
+              deliveredQuantity: di.deliveredQuantity != null ? num(di.deliveredQuantity) : (deliveryStatus === 'delivered' ? num(di.quantity) : 0),
+              unitPrice: num(di.unitPrice) > 0 ? num(di.unitPrice) : num(s.pricePerPacket),
+              itemStatus: di.itemStatus ?? deliveryStatus,
+              failureReason: di.failureReason ?? null,
+              failureNotes: di.failureNotes ?? null,
+            }))
+          : [
+              {
+                productId: s.productId,
+                variantId: s.variantId ?? null,
+                productName: prod ? (s.variantLabel ? `${prod.name} (${s.variantLabel})` : prod.name) : s.variantLabel ?? "—",
+                variantLabel: s.variantLabel ?? null,
+                unit: s.variantUnit ?? prod?.unit ?? null,
+                quantity: scheduledQty,
+                deliveredQuantity: actualQty ?? (deliveryStatus === 'delivered' ? scheduledQty : 0),
+                unitPrice: num(s.pricePerPacket),
+                itemStatus: deliveryStatus,
+              },
+            ],
       });
     }
   }
-
   for (const o of orders) {
     const u = userMap.get(o.userId);
     const areaId = o.areaId ?? u?.assignedAreaId ?? null;
@@ -2187,5 +2238,16 @@ export async function listActiveSubscriptionsForUser(
   userId: string,
   dbOrTx: DBOrTx = db,
 ) {
-  return listActiveSubscriptionsByUser(tenantId, userId, dbOrTx);
+  const subs = await listActiveSubscriptionsByUser(tenantId, userId, dbOrTx);
+  const pendingAmount = await sumActiveByParty(tenantId, 'customer', userId, dbOrTx);
+  const productIds = [...new Set(subs.map((s) => s.productId).filter(Boolean))];
+  const products = productIds.length
+    ? await findBoardProducts(tenantId, productIds, dbOrTx)
+    : [];
+  const productNameById = new Map(products.map((p) => [p.id, p.name]));
+  return subs.map((s) => ({
+    ...s,
+    pendingAmount,
+    productName: productNameById.get(s.productId) ?? null,
+  }));
 }

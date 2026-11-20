@@ -1,7 +1,7 @@
-import { and, desc, eq, ne, sql } from 'drizzle-orm';
+import { and, desc, eq, ilike, inArray, ne, or, sql } from 'drizzle-orm';
 import { db } from '../../shared/db/client.js';
 import type { DBOrTx } from '../../shared/types/index.js';
-import { orderItems, orders, returnItems, returns } from '../../shared/db/schema/index.js';
+import { orderItems, orders, returnItems, returns, users } from '../../shared/db/schema/index.js';
 
 export type ReturnStatus = 'requested' | 'approved' | 'rejected' | 'completed';
 
@@ -72,6 +72,7 @@ export interface ReturnListOpts {
   limit: number;
   offset: number;
   status?: ReturnStatus;
+  search?: string;
 }
 
 export async function listReturnsByUser(
@@ -99,6 +100,19 @@ export async function listReturnsByUser(
 export async function listAllReturns(tenantId: string, opts: ReturnListOpts, dbOrTx: DBOrTx = db) {
   const conds = [eq(returns.tenantId, tenantId)];
   if (opts.status) conds.push(eq(returns.status, opts.status));
+  if (opts.search?.trim()) {
+    const q = `%${opts.search.trim()}%`;
+    const matchedUsers = (dbOrTx as typeof db)
+      .select({ id: users.id })
+      .from(users)
+      .where(
+        and(
+          eq(users.tenantId, tenantId),
+          or(ilike(users.name, q), ilike(users.phone, q), ilike(users.email, q))!,
+        ),
+      );
+    conds.push(or(ilike(returns.reason, q), inArray(returns.userId, matchedUsers))!);
+  }
   const rows = await (dbOrTx as typeof db)
     .select()
     .from(returns)

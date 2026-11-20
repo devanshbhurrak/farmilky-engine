@@ -1,7 +1,7 @@
-import { and, desc, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
 import { db } from '../../shared/db/client.js';
 import type { DBOrTx } from '../../shared/types/index.js';
-import { complaints } from '../../shared/db/schema/index.js';
+import { complaints, users } from '../../shared/db/schema/index.js';
 
 export type ComplaintStatus = 'open' | 'in_progress' | 'resolved' | 'closed';
 
@@ -43,6 +43,8 @@ export interface ComplaintListOpts {
   limit: number;
   offset: number;
   status?: ComplaintStatus;
+  category?: 'order' | 'subscription' | 'delivery' | 'product' | 'other';
+  search?: string;
 }
 
 export async function listComplaintsByUser(
@@ -70,6 +72,26 @@ export async function listComplaintsByUser(
 export async function listAllComplaints(tenantId: string, opts: ComplaintListOpts, dbOrTx: DBOrTx = db) {
   const conds = [eq(complaints.tenantId, tenantId)];
   if (opts.status) conds.push(eq(complaints.status, opts.status));
+  if (opts.category) conds.push(eq(complaints.relatedTo, opts.category));
+  if (opts.search?.trim()) {
+    const q = `%${opts.search.trim()}%`;
+    const matchedUsers = (dbOrTx as typeof db)
+      .select({ id: users.id })
+      .from(users)
+      .where(
+        and(
+          eq(users.tenantId, tenantId),
+          or(ilike(users.name, q), ilike(users.phone, q), ilike(users.email, q))!,
+        ),
+      );
+    conds.push(
+      or(
+        ilike(complaints.subject, q),
+        ilike(complaints.description, q),
+        inArray(complaints.userId, matchedUsers),
+      )!,
+    );
+  }
   const rows = await (dbOrTx as typeof db)
     .select()
     .from(complaints)

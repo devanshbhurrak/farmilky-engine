@@ -45,6 +45,11 @@ export const users = pgTable(
     uniqueIndex('users_email_tenant_partial')
       .on(t.tenantId, t.email)
       .where(sql`${t.email} IS NOT NULL`),
+    // Phone numbers must be unique among active (non-soft-deleted) users of a
+    // tenant. Soft-deleted rows are excluded so a number can be reused.
+    uniqueIndex('users_phone_tenant_active_unique')
+      .on(t.tenantId, t.phone)
+      .where(sql`${t.deletedAt} IS NULL`),
     index('users_tenant_role_idx').on(t.tenantId, t.role),
     index('users_tenant_area_role_idx').on(t.tenantId, t.assignedAreaId, t.role),
     index('users_tenant_active_idx').on(t.tenantId, t.isActive),

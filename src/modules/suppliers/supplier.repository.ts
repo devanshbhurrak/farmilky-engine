@@ -1,7 +1,8 @@
-import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, ilike, isNull, or, sql } from 'drizzle-orm';
 import { db } from '../../shared/db/client.js';
-import { milkCollections, suppliers, transactionSettlements, transactions } from '../../shared/db/schema/index.js';
+import { suppliers, transactionSettlements, transactions } from '../../shared/db/schema/index.js';
 import type { DBOrTx } from '../../shared/types/index.js';
+import { listConfirmedUnsettled } from '../milk-collections/milkCollection.repository.js';
 
 export interface InsertSupplierData {
   name: string;
@@ -43,10 +44,26 @@ export async function findSupplierByPhone(tenantId: string, phone: string, dbOrT
 
 export async function listSuppliers(
   tenantId: string,
-  pagination: { limit: number; offset: number },
+  pagination: { limit: number; offset: number; search?: string; status?: 'all' | 'active' | 'inactive' },
   dbOrTx: DBOrTx = db,
 ) {
   const conds = [eq(suppliers.tenantId, tenantId), isNull(suppliers.deletedAt)];
+  if (pagination.search?.trim()) {
+    const q = `%${pagination.search.trim()}%`;
+    conds.push(
+      or(
+        ilike(suppliers.name, q),
+        ilike(suppliers.phone, q),
+        ilike(suppliers.email, q),
+        ilike(suppliers.location, q),
+      )!,
+    );
+  }
+  if (pagination.status === 'active') {
+    conds.push(eq(suppliers.isActive, true));
+  } else if (pagination.status === 'inactive') {
+    conds.push(eq(suppliers.isActive, false));
+  }
   const rows = await (dbOrTx as typeof db)
     .select()
     .from(suppliers)
@@ -138,30 +155,38 @@ export async function softDeleteSupplierRow(tenantId: string, supplierId: string
   return updated ?? null;
 }
 
-/** Count confirmed-but-unsettled collections for a supplier. */
+/**
+ * Count confirmed collections that still have an unpaid remainder.
+ *
+ * Uses the canonical outstanding query so partially paid collections are
+ * counted correctly (they used to be treated as fully settled).
+ */
 export async function countConfirmedUnsettled(tenantId: string, supplierId: string, dbOrTx: DBOrTx = db) {
+  const items = await listConfirmedUnsettled(tenantId, supplierId, dbOrTx);
+  return items.length;
+}
+
+/**
+ * Total money paid to a supplier: active `supplier_payment` debits minus their
+ * reversal credits. This is the actual cash-out figure, independent of how
+ * much of it has been allocated to collections.
+ */
+export async function sumSupplierPayments(tenantId: string, supplierId: string, dbOrTx: DBOrTx = db) {
   const rows = await (dbOrTx as typeof db)
-    .select({ count: sql<number>`count(*)::int` })
-    .from(milkCollections)
-    .leftJoin(
-      transactions,
-      and(
-        eq(transactions.referenceType, 'milk_collection'),
-        eq(transactions.referenceId, milkCollections.id),
-        eq(transactions.tenantId, tenantId),
-        eq(transactions.status, 'active'),
-      ),
-    )
-    .leftJoin(transactionSettlements, eq(transactionSettlements.settledTxnId, transactions.id))
+    .select({
+      total: sql<string>`COALESCE(SUM(CASE WHEN ${transactions.entryType} = 'debit' THEN ${transactions.amount} ELSE -${transactions.amount} END), 0)`,
+    })
+    .from(transactions)
     .where(
       and(
-        eq(milkCollections.tenantId, tenantId),
-        eq(milkCollections.supplierId, supplierId),
-        eq(milkCollections.status, 'confirmed'),
-        sql`${transactionSettlements.id} IS NULL`,
+        eq(transactions.tenantId, tenantId),
+        eq(transactions.partyType, 'supplier'),
+        eq(transactions.partyId, supplierId),
+        eq(transactions.txnType, 'supplier_payment'),
+        eq(transactions.status, 'active'),
       ),
     );
-  return rows[0]?.count ?? 0;
+  return Number(rows[0]?.total ?? 0);
 }
 
 export async function hasSettlementForTxn(settledTxnId: string, dbOrTx: DBOrTx = db) {

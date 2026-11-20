@@ -11,6 +11,7 @@ import { AppError } from '../../shared/middleware/errorHandler.js';
 import { DELIVERY_ROLES } from '../../shared/constants/permissions.js';
 import type { DBOrTx, DrizzleTx } from '../../shared/types/index.js';
 import type {
+  AdminBalanceSummaryQuery,
   AdminCreateUserInput,
   AdminListQuery,
   AdminUpdateUserInput,
@@ -18,8 +19,12 @@ import type {
   DeliveryConfigInput,
   LoginInput,
   UpdateProfileInput,
+  UserAdjustmentInput,
 } from './user.schema.js';
 import { findTenantBySlug } from '../tenants/tenant.repository.js';
+import { findAreaById } from '../areas/area.repository.js';
+import { transactionService } from '../transactions/transaction.service.js';
+import { settlementService } from '../transactions/settlement.service.js';
 import {
   countUsers,
   createRefreshToken,
@@ -30,6 +35,7 @@ import {
   findUserByPhone,
   findValidRefreshTokenByHash,
   getActiveSubscriptions,
+  getCustomerBalanceSummary,
   getRecentOrders,
   listAddressesByUserIds,
   listUsersWithCounts,
@@ -101,6 +107,27 @@ async function setRlsTenantContext(tenantId: string, dbOrTx: DBOrTx): Promise<vo
   await dbOrTx.execute(sql`SELECT set_config('app.tenant_id', ${tenantId}, true)`);
 }
 
+/**
+ * Serializes concurrent writes for the same tenant+phone inside the current
+ * transaction. The database also has a partial unique index, but taking this
+ * lock first turns a rare race into a clean "already registered" response
+ * instead of a unique-violation 500.
+ */
+async function lockPhoneKey(tenantId: string, phone: string, dbOrTx: DBOrTx): Promise<void> {
+  const key = `users:phone:${tenantId}:${phone}`;
+  await dbOrTx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${key})::bigint)`);
+}
+
+async function assertAreaInTenant(
+  tenantId: string,
+  areaId: string | null | undefined,
+  dbOrTx: DBOrTx,
+): Promise<void> {
+  if (!areaId) return;
+  const area = await findAreaById(tenantId, areaId, dbOrTx);
+  if (!area) throw new AppError('Area not found', 400);
+}
+
 export class AuthService {
   static async register(
     input: CustomerRegisterInput,
@@ -114,6 +141,7 @@ export class AuthService {
       if (!tenant) throw new AppError('Unknown tenant', 400);
       await setRlsTenantContext(tenant.id, dbOrTx);
 
+      await lockPhoneKey(tenant.id, input.phone, dbOrTx);
       const existingPhone = await findUserByPhone(tenant.id, input.phone, dbOrTx);
       if (existingPhone) throw new AppError('Phone already registered', 409);
       if (input.email) {
@@ -221,6 +249,7 @@ export class UserService {
   ) {
     const run = async (dbOrTx: DBOrTx) => {
       if (input.phone) {
+        await lockPhoneKey(tenantId, input.phone, dbOrTx);
         const existing = await findUserByPhone(tenantId, input.phone, dbOrTx);
         if (existing && existing.id !== userId) throw new AppError('Phone already in use', 409);
       }
@@ -254,6 +283,7 @@ export class UserService {
       isActive: query.isActive,
       balance: query.balance,
       unassigned: query.unassigned,
+      areaId: query.areaId,
       search: query.search,
       sortBy: query.sortBy,
       sortOrder: query.sortOrder,
@@ -274,6 +304,15 @@ export class UserService {
       subscriptionCount: Number(r.subscriptionCount ?? 0),
     }));
     return { items, meta: buildMeta(total, page, limit) };
+  }
+
+  /** Tenant-wide customer debt/advance totals for the balances dashboard. */
+  static async getBalanceSummary(
+    tenantId: string,
+    query: AdminBalanceSummaryQuery,
+    tx?: DrizzleTx,
+  ) {
+    return getCustomerBalanceSummary(tenantId, { search: query.search }, tx ?? db);
   }
 
   static async getAdminDetail(tenantId: string, id: string, tx?: DrizzleTx) {
@@ -299,12 +338,14 @@ export class UserService {
     tx?: DrizzleTx,
   ) {
     const run = async (dbOrTx: DBOrTx) => {
+      await lockPhoneKey(tenantId, input.phone, dbOrTx);
       const existingPhone = await findUserByPhone(tenantId, input.phone, dbOrTx);
       if (existingPhone) throw new AppError('Phone already registered', 409);
       if (input.email) {
         const existingEmail = await findUserByEmail(tenantId, input.email, dbOrTx);
         if (existingEmail) throw new AppError('Email already registered', 409);
       }
+      await assertAreaInTenant(tenantId, input.assignedAreaId, dbOrTx);
       const passwordHash = await bcrypt.hash(input.password, env.bcryptRounds);
       const user = await createUser(
         {
@@ -314,6 +355,7 @@ export class UserService {
           email: input.email,
           passwordHash,
           role: input.role,
+          isActive: input.isActive,
           assignedAreaId: input.assignedAreaId,
           deliverySequence: input.deliverySequence,
           createdById,
@@ -343,12 +385,16 @@ export class UserService {
       if (!existing) throw new AppError('User not found', 404);
 
       if (input.phone && input.phone !== existing.phone) {
+        await lockPhoneKey(tenantId, input.phone, dbOrTx);
         const clash = await findUserByPhone(tenantId, input.phone, dbOrTx);
         if (clash && clash.id !== id) throw new AppError('Phone already in use', 409);
       }
       if (input.email !== undefined && input.email !== existing.email && input.email !== null) {
         const clash = await findUserByEmail(tenantId, input.email, dbOrTx);
         if (clash && clash.id !== id) throw new AppError('Email already in use', 409);
+      }
+      if (input.assignedAreaId !== undefined) {
+        await assertAreaInTenant(tenantId, input.assignedAreaId, dbOrTx);
       }
 
       let passwordHash: string | undefined;
@@ -395,6 +441,97 @@ export class UserService {
     return withTransaction(run);
   }
 
+  static async createAdjustment(
+    tenantId: string,
+    userId: string,
+    input: UserAdjustmentInput,
+    createdById: string,
+    tx?: DrizzleTx,
+  ) {
+    let syncUserId: string | null = null;
+    let syncDate: string | undefined;
+    const run = async (dbOrTx: DrizzleTx) => {
+      const user = await findUserById(userId, tenantId, dbOrTx);
+      if (!user) throw new AppError('User not found', 404);
+      if (user.role !== 'customer') {
+        throw new AppError('Adjustments can only be applied to customers', 400);
+      }
+
+      const entryType = input.type === 'credit_adjustment' ? 'credit' : 'debit';
+      const txn = await transactionService.createTransaction(
+        {
+          tenantId,
+          partyType: 'customer',
+          partyId: userId,
+          txnType: input.type,
+          entryType,
+          amount: input.amount,
+          effectiveDate: input.date,
+          description: `${input.type.replace('_', ' ').toLowerCase()}`,
+          notes: input.notes ?? null,
+          createdById,
+        },
+        dbOrTx,
+      );
+
+      // A credit adjustment behaves like a payment: apply it FIFO so open
+      // debits and their invoice statuses stay reconciled.
+      if (entryType === 'credit') {
+        await settlementService.allocateFifo(tenantId, txn.id, dbOrTx);
+      }
+
+      syncUserId = userId;
+      syncDate = input.date;
+      return txn;
+    };
+    const result = tx ? await run(tx) : await withTransaction(run);
+    if (syncUserId) {
+      try {
+        const { syncInvoiceStatusAfterPayment } = await import('../../shared/services/invoiceService.js');
+        await syncInvoiceStatusAfterPayment(tenantId, syncUserId, syncDate);
+      } catch {
+        // Invoice sync must never break the adjustment flow.
+      }
+    }
+    return result;
+  }
+
+  static async deleteCustomer(
+    tenantId: string,
+    id: string,
+    tx?: DrizzleTx,
+  ) {
+    const run = async (dbOrTx: DBOrTx) => {
+      const user = await findUserById(id, tenantId, dbOrTx);
+      if (!user) throw new AppError('User not found', 404);
+      if (user.role !== 'customer') {
+        throw new AppError('Only customers can be deleted here', 400);
+      }
+      if (Number(user.accountBalance) !== 0) {
+        throw new AppError('Settle the customer balance before deleting', 409);
+      }
+      const activeSubscriptions = await getActiveSubscriptions(id, tenantId, dbOrTx);
+      if (activeSubscriptions.length > 0) {
+        throw new AppError('Cancel active subscriptions before deleting', 409);
+      }
+      const deleted = await updateUserById(
+        id,
+        tenantId,
+        {
+          isActive: false,
+          deletedAt: new Date(),
+          assignedAreaId: null,
+          deliverySequence: null,
+        },
+        dbOrTx,
+      );
+      if (!deleted) throw new AppError('User not found', 404);
+      return { deleted: true, id };
+    };
+    if (tx) return run(tx);
+    return withTransaction(run);
+  }
+
   static async updateDeliveryConfig(
     tenantId: string,
     id: string,
@@ -404,6 +541,7 @@ export class UserService {
     const run = async (dbOrTx: DBOrTx) => {
       const existing = await findUserById(id, tenantId, dbOrTx);
       if (!existing) throw new AppError('User not found', 404);
+      await assertAreaInTenant(tenantId, input.assignedAreaId, dbOrTx);
       const updated = await updateUserById(
         id,
         tenantId,

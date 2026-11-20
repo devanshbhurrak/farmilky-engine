@@ -4,7 +4,10 @@ import { AppError } from '../../shared/middleware/errorHandler.js';
 import type { DBOrTx, DrizzleTx } from '../../shared/types/index.js';
 import { istToday, round2, toDateOnlyString } from '../../shared/utils/dateUtils.js';
 import { buildMeta, parsePagination } from '../../shared/utils/pagination.js';
-import { listConfirmedUnsettled } from '../milk-collections/milkCollection.repository.js';
+import {
+  listConfirmedUnsettled,
+  unsettledRemaining,
+} from '../milk-collections/milkCollection.repository.js';
 import { findSupplierById } from '../suppliers/supplier.repository.js';
 import { transactionService } from '../transactions/transaction.service.js';
 import {
@@ -20,6 +23,56 @@ import type {
   SupplierHistoryQuery,
 } from './supplierPayment.schema.js';
 
+export interface SupplierOutstandingLike {
+  txnId: string;
+  collectionDate: string;
+  session: string;
+  txnAmount: string;
+  settledAmount: string;
+}
+
+export interface SupplierSettlementPlan {
+  allocations: Array<{ txnId: string; amount: number }>;
+  settledTotal: number;
+  unappliedAmount: number;
+}
+
+/**
+ * Allocate a supplier payment FIFO across each collection's remaining balance.
+ *
+ * Invariants:
+ * - a collection is never over-settled (`txnAmount - settledAmount` is the cap)
+ * - total allocation never exceeds the amount paid (excess is an advance)
+ * - partial payments leave an exact remainder rather than settling the whole row
+ */
+export function planSupplierSettlements(
+  items: SupplierOutstandingLike[],
+  amount: number,
+): SupplierSettlementPlan {
+  // Same-day morning collections are paid before evening ones.
+  const sessionRank = (session: string) => (session === 'morning' ? 0 : 1);
+  const ordered = [...items].sort(
+    (a, b) =>
+      a.collectionDate.localeCompare(b.collectionDate) || sessionRank(a.session) - sessionRank(b.session),
+  );
+  let remaining = round2(amount);
+  const allocations: Array<{ txnId: string; amount: number }> = [];
+  for (const item of ordered) {
+    if (remaining <= 0) break;
+    const outstanding = unsettledRemaining(item);
+    if (outstanding <= 0) continue;
+    const apply = round2(Math.min(outstanding, remaining));
+    if (apply <= 0) continue;
+    allocations.push({ txnId: item.txnId, amount: apply });
+    remaining = round2(remaining - apply);
+  }
+  return {
+    allocations,
+    settledTotal: round2(allocations.reduce((s, a) => s + a.amount, 0)),
+    unappliedAmount: remaining,
+  };
+}
+
 export async function recordSupplierPayment(
   tenantId: string,
   input: RecordSupplierPaymentInput,
@@ -30,22 +83,28 @@ export async function recordSupplierPayment(
     const supplier = await findSupplierById(tenantId, input.supplierId, t);
     if (!supplier) throw new AppError('Supplier not found', 404);
 
-    const allOutstanding = await listConfirmedUnsettled(tenantId, input.supplierId, t);
-    let items = allOutstanding;
+    let candidates = await listConfirmedUnsettled(tenantId, input.supplierId, t);
+
     if (input.settleCollectionIds && input.settleCollectionIds.length > 0) {
       const wanted = new Set(input.settleCollectionIds);
-      items = allOutstanding.filter((o) => wanted.has(o.collectionId));
-      if (items.length !== wanted.size) {
+      candidates = candidates.filter((o) => wanted.has(o.collectionId));
+      if (candidates.length !== wanted.size) {
         throw new AppError('One or more collections are invalid, not confirmed, or already settled', 400);
       }
-      for (const item of items) {
-        if (item.supplierId !== input.supplierId) {
-          throw new AppError('Collection does not belong to supplier', 400);
-        }
-      }
+    }
+    if (input.fromDate) {
+      candidates = candidates.filter((i) => i.collectionDate >= input.fromDate!);
+    }
+    if (input.toDate) {
+      candidates = candidates.filter((i) => i.collectionDate <= input.toDate!);
     }
 
-    const settledTotal = round2(items.reduce((s, i) => s + Number(i.txnAmount), 0));
+    // Allocate the payment FIFO across each collection's *remaining* balance.
+    // Never settle more than was actually paid: an underpayment leaves a
+    // partial remainder, and an overpayment is a genuine supplier advance.
+    const plan = planSupplierSettlements(candidates, input.amount);
+    const { allocations, settledTotal, unappliedAmount: remaining } = plan;
+
     const effectiveDate = input.date ?? toDateOnlyString(istToday());
 
     const paymentTxn = await transactionService.createTransaction(
@@ -66,36 +125,24 @@ export async function recordSupplierPayment(
       t,
     );
 
-    for (const item of items) {
-      await insertSettlement(tenantId, paymentTxn.id, item.txnId, item.txnAmount, t);
-    }
-
-    let differenceAdjustment: unknown = null;
-    const diff = round2(input.amount - settledTotal);
-    if (Math.abs(diff) > 0.01) {
-      differenceAdjustment = await transactionService.createTransaction(
-        {
-          tenantId,
-          partyType: 'supplier',
-          partyId: input.supplierId,
-          txnType: 'supplier_adjustment',
-          txnCategory: 'payment_difference',
-          entryType: diff > 0 ? 'debit' : 'credit',
-          amount: Math.abs(diff),
-          effectiveDate,
-          description: 'Auto payment difference adjustment',
-          notes: `Paid ${input.amount} against ${settledTotal} settled`,
-          createdById: adminId,
-        },
+    for (const allocation of allocations) {
+      await insertSettlement(
+        tenantId,
+        paymentTxn.id,
+        allocation.txnId,
+        allocation.amount.toFixed(2),
         t,
       );
     }
 
     return {
       payment: paymentTxn,
-      settledCount: items.length,
+      settledCount: allocations.length,
       settledTotal,
-      adjustment: differenceAdjustment,
+      unappliedAmount: remaining,
+      // Retained for API compatibility: differences are no longer "corrected"
+      // with a synthetic adjustment, which previously double-counted the ledger.
+      adjustment: null,
     };
   };
   if (tx) return run(tx);
@@ -107,7 +154,7 @@ export async function getOutstanding(tenantId: string, query: OutstandingQuery, 
     const supplier = await findSupplierById(tenantId, query.supplierId, dbOrTx);
     if (!supplier) throw new AppError('Supplier not found', 404);
     const items = await listConfirmedUnsettled(tenantId, query.supplierId, dbOrTx);
-    const outstandingAmount = round2(items.reduce((s, i) => s + Number(i.txnAmount), 0));
+    const outstandingAmount = round2(items.reduce((s, i) => s + unsettledRemaining(i), 0));
     return {
       outstanding: [
         {
@@ -125,7 +172,7 @@ export async function getOutstanding(tenantId: string, query: OutstandingQuery, 
   const bySupplier = new Map<string, { amount: number; count: number; earliest: string | null }>();
   for (const item of items) {
     const cur = bySupplier.get(item.supplierId) ?? { amount: 0, count: 0, earliest: null };
-    cur.amount = round2(cur.amount + Number(item.txnAmount));
+    cur.amount = round2(cur.amount + unsettledRemaining(item));
     cur.count += 1;
     if (!cur.earliest || item.collectionDate < cur.earliest) cur.earliest = item.collectionDate;
     bySupplier.set(item.supplierId, cur);
@@ -164,6 +211,8 @@ export async function getCollectionTotal(tenantId: string, query: CollectionTota
   const adjustmentNet = round2(summary.adjustmentNet);
   return {
     collectionTotal,
+    // `total` is the field consumed by the console's supplier payment form.
+    total: collectionTotal,
     collectionCount: summary.collectionCount,
     adjustmentNet,
     grandTotal: round2(collectionTotal + adjustmentNet),
@@ -181,7 +230,7 @@ export async function getSupplierPaymentHistory(
   if (!supplier) throw new AppError('Supplier not found', 404);
   const { page, limit, offset } = parsePagination(query);
   const { rows, total } = await listSupplierHistoryTxns(tenantId, supplierId, { limit, offset }, dbOrTx);
-  return { rows, meta: buildMeta(total, page, limit), supplier };
+  return { rows: rows.map(toSupplierPaymentDto), meta: buildMeta(total, page, limit), supplier };
 }
 
 export async function listSupplierPayments(
@@ -190,6 +239,45 @@ export async function listSupplierPayments(
   dbOrTx: DBOrTx = db,
 ) {
   const { page, limit, offset } = parsePagination(query);
-  const { rows, total } = await listSupplierHistoryTxns(tenantId, query.supplierId, { limit, offset }, dbOrTx);
-  return { rows, meta: buildMeta(total, page, limit) };
+  const { rows, total } = await listSupplierHistoryTxns(
+    tenantId,
+    query.supplierId,
+    { limit, offset, fromDate: query.fromDate, toDate: query.toDate },
+    dbOrTx,
+  );
+  return { rows: rows.map(toSupplierPaymentDto), meta: buildMeta(total, page, limit) };
+}
+
+/** Flatten a transaction row into the supplier-payment shape the console renders. */
+function toSupplierPaymentDto(row: {
+  txn: {
+    id: string;
+    partyId: string | null;
+    amount: string;
+    effectiveDate: string;
+    paymentMethod: string | null;
+    paymentRef: string | null;
+    notes: string | null;
+    txnType: string;
+    txnNumber: string;
+    createdAt: Date;
+  };
+  supplierName: string | null;
+}) {
+  const { txn, supplierName } = row;
+  return {
+    id: txn.id,
+    supplierId: txn.partyId,
+    supplierName,
+    amount: Number(txn.amount),
+    date: txn.effectiveDate,
+    fromDate: null,
+    toDate: null,
+    paymentMethod: txn.paymentMethod,
+    transactionRef: txn.paymentRef,
+    notes: txn.notes,
+    type: txn.txnType,
+    txnNumber: txn.txnNumber,
+    createdAt: txn.createdAt,
+  };
 }

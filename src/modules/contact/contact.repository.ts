@@ -1,4 +1,4 @@
-import { and, count, desc, eq } from 'drizzle-orm';
+import { and, count, desc, eq, ilike, or } from 'drizzle-orm';
 import { db } from '../../shared/db/client.js';
 import type { DBOrTx } from '../../shared/types/index.js';
 import { contactMessages, tenants } from '../../shared/db/schema/index.js';
@@ -26,13 +26,23 @@ export async function createMessageRow(
 
 export async function listMessages(
   tenantId: string,
-  opts: { status?: string; limit: number; offset: number },
+  opts: { status?: string; search?: string; limit: number; offset: number },
   dbOrTx: DBOrTx = db,
 ) {
   const conditions = [eq(contactMessages.tenantId, tenantId)];
   if (opts.status) {
     conditions.push(
       eq(contactMessages.status, opts.status as typeof contactMessages.status.enumValues[number]),
+    );
+  }
+  if (opts.search?.trim()) {
+    const q = `%${opts.search.trim()}%`;
+    conditions.push(
+      or(
+        ilike(contactMessages.name, q),
+        ilike(contactMessages.email, q),
+        ilike(contactMessages.message, q),
+      )!,
     );
   }
   return (dbOrTx as typeof db)
@@ -46,13 +56,23 @@ export async function listMessages(
 
 export async function countMessages(
   tenantId: string,
-  opts: { status?: string },
+  opts: { status?: string; search?: string },
   dbOrTx: DBOrTx = db,
 ) {
   const conditions = [eq(contactMessages.tenantId, tenantId)];
   if (opts.status) {
     conditions.push(
       eq(contactMessages.status, opts.status as typeof contactMessages.status.enumValues[number]),
+    );
+  }
+  if (opts.search?.trim()) {
+    const q = `%${opts.search.trim()}%`;
+    conditions.push(
+      or(
+        ilike(contactMessages.name, q),
+        ilike(contactMessages.email, q),
+        ilike(contactMessages.message, q),
+      )!,
     );
   }
   const rows = await (dbOrTx as typeof db)

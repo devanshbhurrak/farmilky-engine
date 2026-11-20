@@ -16,6 +16,8 @@ export const updateComplaintStatusSchema = z.object({
 export const complaintListQuerySchema = z.object({
   page: z.string().optional(),
   limit: z.string().optional(),
+  search: z.string().max(120).optional(),
+  category: z.enum(['order', 'subscription', 'delivery', 'product', 'other']).optional(),
   status: z.enum(['open', 'in_progress', 'resolved', 'closed']).optional(),
 });
 

@@ -32,6 +32,7 @@ export const updateReturnStatusSchema = z
 export const returnListQuerySchema = z.object({
   page: z.string().optional(),
   limit: z.string().optional(),
+  search: z.string().max(120).optional(),
   status: z.enum(['requested', 'approved', 'rejected', 'completed']).optional(),
 });
 

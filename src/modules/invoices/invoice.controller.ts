@@ -26,6 +26,17 @@ import type {
 
 // ── Admin ───────────────────────────────────────────────────────────────────
 
+function addBillingPeriod(invoice: any): any {
+  if (!invoice) return invoice;
+  return {
+    ...invoice,
+    billingPeriod: {
+      month: invoice.billingMonth,
+      year: invoice.billingYear,
+    },
+  };
+}
+
 export const listInvoicesAdminController = async (c: Context) => {
   const user = c.get('user') as AuthUser;
   const query = (c.get('query') ?? {}) as AdminInvoiceListQuery;
@@ -41,14 +52,18 @@ export const listInvoicesAdminController = async (c: Context) => {
     },
     { limit, offset },
   );
-  return paginated(c, rows, buildMeta(total, page, limit));
+  const rowsWithPeriod = rows.map(addBillingPeriod);
+  return paginated(c, rowsWithPeriod, buildMeta(total, page, limit));
 };
 
 export const getInvoiceDetailAdminController = async (c: Context) => {
   const user = c.get('user') as AuthUser;
   const params = c.get('params') as InvoiceIdParam;
   const detail = await getInvoiceDetail(user.tenantId, params.id);
-  return ok(c, detail);
+  return ok(c, {
+    ...detail,
+    invoice: addBillingPeriod(detail.invoice),
+  });
 };
 
 function currentMonthYear(): { month: number; year: number } {
@@ -75,8 +90,9 @@ export const generateInvoiceAdminController = async (c: Context) => {
       : result.action === 'regenerated'
         ? 'Invoice regenerated successfully.'
         : 'Invoice generated successfully.';
-  if (result.action === 'skipped') return ok(c, { message, invoice: result.invoice, action: result.action });
-  return created(c, { message, invoice: result.invoice, action: result.action });
+  const invoiceWithPeriod = addBillingPeriod(result.invoice);
+  if (result.action === 'skipped') return ok(c, { message, invoice: invoiceWithPeriod, action: result.action });
+  return created(c, { message, invoice: invoiceWithPeriod, action: result.action });
 };
 
 export const bulkGenerateInvoicesController = async (c: Context) => {
@@ -109,7 +125,7 @@ export const regenerateInvoiceAdminController = async (c: Context) => {
     adminId: user.id,
     notes: body.notes,
   });
-  return ok(c, { message: 'Invoice regenerated.', invoice: result.invoice });
+  return ok(c, { message: 'Invoice regenerated.', invoice: addBillingPeriod(result.invoice) });
 };
 
 export const updateInvoiceStatusController = async (c: Context) => {
@@ -148,7 +164,7 @@ export const updateInvoiceStatusController = async (c: Context) => {
   }
 
   const updated = await invoiceRepo.updateInvoice(user.tenantId, params.id, patch);
-  return ok(c, { message: 'Status updated.', invoice: updated });
+  return ok(c, { message: 'Status updated.', invoice: addBillingPeriod(updated) });
 };
 
 export const sendInvoiceWhatsAppController = async (c: Context) => {
@@ -163,9 +179,10 @@ export const downloadInvoicePDFAdminController = async (c: Context) => {
   const params = c.get('params') as InvoiceIdParam;
   const query = (c.get('query') ?? {}) as InvoicePdfQuery;
   const detail = await getInvoiceDetail(user.tenantId, params.id);
+  const invoiceWithPeriod = addBillingPeriod(detail.invoice);
   const pdfBuffer = await generateInvoicePDF(
     {
-      ...detail.invoice,
+      ...invoiceWithPeriod,
       lineItems: detail.lineItems,
       productSummary: detail.productSummary,
       customer: detail.customer,
@@ -180,7 +197,7 @@ export const downloadInvoicePDFAdminController = async (c: Context) => {
   );
   return c.body(new Uint8Array(pdfBuffer), 200, {
     'Content-Type': 'application/pdf',
-    'Content-Disposition': `attachment; filename="${detail.invoice.invoiceNumber}.pdf"`,
+    'Content-Disposition': `attachment; filename="${invoiceWithPeriod.invoiceNumber}.pdf"`,
   });
 };
 
@@ -196,14 +213,18 @@ export const listMyInvoicesController = async (c: Context) => {
     { month: query.month, year: query.year, excludeVoided: true },
     { limit, offset },
   );
-  return paginated(c, rows, buildMeta(total, page, limit));
+  const rowsWithPeriod = rows.map(addBillingPeriod);
+  return paginated(c, rowsWithPeriod, buildMeta(total, page, limit));
 };
 
 export const getMyInvoiceDetailController = async (c: Context) => {
   const user = c.get('user') as AuthUser;
   const params = c.get('params') as InvoiceIdParam;
   const detail = await getMyInvoiceDetail(user.tenantId, user.id, params.id);
-  return ok(c, detail);
+  return ok(c, {
+    ...detail,
+    invoice: addBillingPeriod(detail.invoice),
+  });
 };
 
 export const downloadMyInvoicePDFController = async (c: Context) => {
@@ -211,9 +232,10 @@ export const downloadMyInvoicePDFController = async (c: Context) => {
   const params = c.get('params') as InvoiceIdParam;
   const query = (c.get('query') ?? {}) as InvoicePdfQuery;
   const detail = await getMyInvoiceDetail(user.tenantId, user.id, params.id);
+  const invoiceWithPeriod = addBillingPeriod(detail.invoice);
   const pdfBuffer = await generateInvoicePDF(
     {
-      ...detail.invoice,
+      ...invoiceWithPeriod,
       lineItems: detail.lineItems,
       productSummary: detail.productSummary,
     },
@@ -221,6 +243,6 @@ export const downloadMyInvoicePDFController = async (c: Context) => {
   );
   return c.body(new Uint8Array(pdfBuffer), 200, {
     'Content-Type': 'application/pdf',
-    'Content-Disposition': `attachment; filename="${detail.invoice.invoiceNumber}.pdf"`,
+    'Content-Disposition': `attachment; filename="${invoiceWithPeriod.invoiceNumber}.pdf"`,
   });
 };

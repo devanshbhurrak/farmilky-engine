@@ -13,6 +13,10 @@ export const generateSchema = z.object({
 export const manifestQuerySchema = z.object({
   date: dateString.optional(),
   slot: manifestSlotSchema.optional(),
+  agentId: uuid.optional(),
+  status: z.enum(['draft', 'active', 'completed']).optional(),
+  page: z.string().optional(),
+  limit: z.string().optional(),
 });
 
 export const manifestHistoryQuerySchema = z.object({

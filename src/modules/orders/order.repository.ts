@@ -1,4 +1,4 @@
-import { and, count, desc, eq, ilike, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gte, ilike, inArray, isNull, lte, or, sql } from 'drizzle-orm';
 import { db } from '../../shared/db/client.js';
 import type { DBOrTx } from '../../shared/types/index.js';
 import {
@@ -174,9 +174,24 @@ export async function countOrdersByUser(
   return rows[0]?.value ?? 0;
 }
 
-function buildAdminConditions(tenantId: string, opts: { status?: OrderStatus; search?: string }) {
+export interface AdminOrderFilters {
+  status?: OrderStatus;
+  paymentStatus?: PaymentStatus;
+  paymentMethod?: PaymentMethod;
+  customerId?: string;
+  search?: string;
+  from?: string;
+  to?: string;
+}
+
+function buildAdminConditions(tenantId: string, opts: AdminOrderFilters) {
   const conditions = [eq(orders.tenantId, tenantId)];
   if (opts.status) conditions.push(eq(orders.orderStatus, opts.status));
+  if (opts.paymentStatus) conditions.push(eq(orders.paymentStatus, opts.paymentStatus));
+  if (opts.paymentMethod) conditions.push(eq(orders.paymentMethod, opts.paymentMethod));
+  if (opts.customerId) conditions.push(eq(orders.userId, opts.customerId));
+  if (opts.from) conditions.push(gte(orders.orderDate, opts.from));
+  if (opts.to) conditions.push(lte(orders.orderDate, opts.to));
   if (opts.search) {
     const escaped = opts.search.replace(/[\\%_]/g, (m) => `\\${m}`);
     const like = `%${escaped}%`;
@@ -194,15 +209,27 @@ function buildAdminConditions(tenantId: string, opts: { status?: OrderStatus; se
 
 export async function listOrdersAdmin(
   tenantId: string,
-  opts: { limit: number; offset: number; status?: OrderStatus; search?: string },
+  opts: AdminOrderFilters & {
+    limit: number;
+    offset: number;
+    sortBy?: 'createdAt' | 'orderDate' | 'totalAmount';
+    sortOrder?: 'asc' | 'desc';
+  },
   dbOrTx: DBOrTx = db,
 ) {
+  const sortColumn =
+    opts.sortBy === 'orderDate'
+      ? orders.orderDate
+      : opts.sortBy === 'totalAmount'
+        ? orders.totalAmount
+        : orders.createdAt;
+  const direction = opts.sortOrder === 'asc' ? asc : desc;
   const rows = await (dbOrTx as typeof db)
     .select()
     .from(orders)
     .leftJoin(users, eq(users.id, orders.userId))
     .where(and(...buildAdminConditions(tenantId, opts)))
-    .orderBy(desc(orders.createdAt))
+    .orderBy(direction(sortColumn))
     .limit(opts.limit)
     .offset(opts.offset);
   return rows.map((r) => ({
@@ -214,7 +241,7 @@ export async function listOrdersAdmin(
 
 export async function countOrdersAdmin(
   tenantId: string,
-  opts: { status?: OrderStatus; search?: string },
+  opts: AdminOrderFilters,
   dbOrTx: DBOrTx = db,
 ) {
   const rows = await (dbOrTx as typeof db)

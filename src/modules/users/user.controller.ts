@@ -4,6 +4,7 @@ import { isCrossSite, isProd } from '../../shared/config/env.js';
 import { created, ok, paginated } from '../../shared/utils/response.js';
 import type { AuthUser, HonoEnv } from '../../shared/types/index.js';
 import type {
+  AdminBalanceSummaryQuery,
   AdminCreateUserInput,
   AdminListQuery,
   AdminUpdateUserInput,
@@ -15,7 +16,6 @@ import type {
   UserIdParam,
 } from './user.schema.js';
 import { AuthService, UserService } from './user.service.js';
-import { transactionService } from '../transactions/transaction.service.js';
 
 function baseCookieOptions(maxAge: number) {
   return {
@@ -98,6 +98,13 @@ export async function createAdminUser(c: Context<HonoEnv>) {
   return created(c, createdUser);
 }
 
+export async function getBalanceSummary(c: Context<HonoEnv>) {
+  const user = c.get('user') as AuthUser;
+  const query = (c.get('query') ?? {}) as AdminBalanceSummaryQuery;
+  const summary = await UserService.getBalanceSummary(user.tenantId, query);
+  return ok(c, summary);
+}
+
 export async function getAdminUser(c: Context<HonoEnv>) {
   const user = c.get('user') as AuthUser;
   const params = c.get('params') as UserIdParam;
@@ -126,19 +133,13 @@ export async function createUserAdjustment(c: Context<HonoEnv>) {
   const params = c.get('params') as UserIdParam;
   const body = c.get('body') as UserAdjustmentInput;
 
-  const entryType = body.type === 'credit_adjustment' ? 'credit' : 'debit';
-  const txn = await transactionService.createTransaction({
-    tenantId: user.tenantId,
-    partyType: 'customer',
-    partyId: params.id,
-    txnType: body.type,
-    entryType,
-    amount: body.amount,
-    effectiveDate: body.date,
-    description: `${body.type.replace('_', ' ').toLowerCase()}`,
-    notes: body.notes ?? null,
-    createdById: user.id,
-  });
-
+  const txn = await UserService.createAdjustment(user.tenantId, params.id, body, user.id);
   return created(c, txn);
+}
+
+export async function deleteAdminUser(c: Context<HonoEnv>) {
+  const user = c.get('user') as AuthUser;
+  const params = c.get('params') as UserIdParam;
+  const result = await UserService.deleteCustomer(user.tenantId, params.id);
+  return ok(c, result);
 }

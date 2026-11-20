@@ -29,12 +29,16 @@ export async function createContactMessage(
 
 export async function listContactMessagesService(
   tenantId: string,
-  opts: { status?: string; page: number; limit: number; offset: number },
+  opts: { status?: string; search?: string; page: number; limit: number; offset: number },
   dbOrTx: DBOrTx = db,
 ) {
   const [items, total] = await Promise.all([
-    listMessages(tenantId, { status: opts.status, limit: opts.limit, offset: opts.offset }, dbOrTx),
-    countMessages(tenantId, { status: opts.status }, dbOrTx),
+    listMessages(
+      tenantId,
+      { status: opts.status, search: opts.search, limit: opts.limit, offset: opts.offset },
+      dbOrTx,
+    ),
+    countMessages(tenantId, { status: opts.status, search: opts.search }, dbOrTx),
   ]);
   return { items, total };
 }

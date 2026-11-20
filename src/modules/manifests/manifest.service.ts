@@ -16,6 +16,7 @@ import { listActiveSubscriptionsDue, listSubscriptionSlotsForSubs } from '../sub
 import type { UpdateEntryInput } from './manifest.schema.js';
 import {
   countPending,
+  countManifestsByDate,
   findDefaultAddresses,
   findEntryWithManifest,
   findIncomplete,
@@ -34,6 +35,7 @@ import {
   updateEntry,
   updateManifestStatus,
   upsertManifest,
+  type ManifestListFilters,
   type ManifestSlot,
   type NewManifestEntry,
 } from './manifest.repository.js';
@@ -412,10 +414,15 @@ export async function updateManifestEntry(
 export async function listManifestsByDateService(
   tenantId: string,
   date: string,
-  slot: ManifestSlot | undefined,
+  filters: ManifestListFilters,
+  pagination: { limit: number; offset: number },
   dbOrTx: DBOrTx = db,
 ) {
-  return listManifestsByDate(tenantId, date, slot, dbOrTx);
+  const [items, total] = await Promise.all([
+    listManifestsByDate(tenantId, date, filters, pagination, dbOrTx),
+    countManifestsByDate(tenantId, date, filters, dbOrTx),
+  ]);
+  return { items, total };
 }
 
 export async function getManifestService(tenantId: string, id: string, dbOrTx: DBOrTx = db) {

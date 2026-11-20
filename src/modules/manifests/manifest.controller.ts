@@ -1,7 +1,8 @@
 import type { Context } from 'hono';
 import { AppError } from '../../shared/middleware/errorHandler.js';
 import type { AuthUser } from '../../shared/types/index.js';
-import { created, ok } from '../../shared/utils/response.js';
+import { buildMeta, parsePagination } from '../../shared/utils/pagination.js';
+import { created, ok, paginated } from '../../shared/utils/response.js';
 import { istToday, toDateOnlyString } from '../../shared/utils/dateUtils.js';
 import type {
   GenerateInput,
@@ -35,8 +36,14 @@ export const listManifestsController = async (c: Context) => {
   const user = c.get('user') as AuthUser;
   const query = (c.get('query') ?? {}) as ManifestQuery;
   const date = query.date ?? toDateOnlyString(istToday());
-  const manifests = await listManifestsByDateService(user.tenantId, date, query.slot);
-  return ok(c, { count: manifests.length, manifests });
+  const { page, limit, offset } = parsePagination(query);
+  const { items, total } = await listManifestsByDateService(
+    user.tenantId,
+    date,
+    { slot: query.slot, agentId: query.agentId, status: query.status },
+    { limit, offset },
+  );
+  return paginated(c, items, buildMeta(total, page, limit));
 };
 
 export const getManifestController = async (c: Context) => {

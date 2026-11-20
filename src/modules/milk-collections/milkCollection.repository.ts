@@ -244,16 +244,24 @@ export interface UnsettledItem {
   ratePerLiter: string;
   txnId: string;
   txnAmount: string;
+  /** Sum of active settlement rows applied to this collection's debit txn. */
+  settledAmount: string;
 }
 
-/** Confirmed collections whose linked txn has no settlement rows. */
+/**
+ * Confirmed collections whose linked txn is not fully settled.
+ *
+ * Partial settlement is supported: a collection is outstanding while
+ * `txnAmount - SUM(active settlements)` is positive. Fully settled rows are
+ * excluded so callers never double-pay them.
+ */
 export async function listConfirmedUnsettled(tenantId: string, supplierId?: string, dbOrTx: DBOrTx = db) {
   const conds = [
     eq(milkCollections.tenantId, tenantId),
     eq(milkCollections.status, 'confirmed' as const),
-    sql`${transactionSettlements.id} IS NULL`,
   ];
   if (supplierId) conds.push(eq(milkCollections.supplierId, supplierId));
+  const settledSql = sql<string>`COALESCE(SUM(CASE WHEN ${transactionSettlements.status} = 'active' THEN ${transactionSettlements.amount} ELSE 0 END), 0)`;
   const rows = await (dbOrTx as typeof db)
     .select({
       collectionId: milkCollections.id,
@@ -264,6 +272,7 @@ export async function listConfirmedUnsettled(tenantId: string, supplierId?: stri
       ratePerLiter: milkCollections.ratePerLiter,
       txnId: transactions.id,
       txnAmount: transactions.amount,
+      settledAmount: settledSql,
     })
     .from(milkCollections)
     .innerJoin(
@@ -275,10 +284,24 @@ export async function listConfirmedUnsettled(tenantId: string, supplierId?: stri
         eq(transactions.status, 'active'),
       ),
     )
-    .leftJoin(transactionSettlements, eq(transactionSettlements.settledTxnId, transactions.id))
+    .leftJoin(
+      transactionSettlements,
+      and(
+        eq(transactionSettlements.settledTxnId, transactions.id),
+        eq(transactionSettlements.tenantId, tenantId),
+      ),
+    )
     .where(and(...conds))
+    .groupBy(milkCollections.id, transactions.id)
     .orderBy(milkCollections.collectionDate);
-  return rows as UnsettledItem[];
+  return (rows as UnsettledItem[]).filter(
+    (r) => Number(r.txnAmount) - Number(r.settledAmount) > 0.005,
+  );
+}
+
+/** Outstanding amount (txnAmount - active settlements) for one collection row. */
+export function unsettledRemaining(item: Pick<UnsettledItem, 'txnAmount' | 'settledAmount'>): number {
+  return Math.max(0, Math.round((Number(item.txnAmount) - Number(item.settledAmount)) * 100) / 100);
 }
 
 /** Active linked txn for a collection, if any. */

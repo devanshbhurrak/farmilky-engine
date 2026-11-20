@@ -27,6 +27,7 @@ export const listContactMessagesController = async (c: Context) => {
   const { page, limit, offset } = parsePagination(query);
   const { items, total } = await listContactMessagesService(user.tenantId, {
     status: query.status,
+    search: query.search,
     page,
     limit,
     offset,

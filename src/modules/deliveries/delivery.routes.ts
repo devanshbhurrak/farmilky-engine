@@ -122,6 +122,15 @@ deliveryRoutes.get(
 );
 
 deliveryRoutes.get(
+  '/admin/summary',
+  auth,
+  tenant,
+  deliveryOrAdmin,
+  validateQuery(deliveryQuerySchema),
+  customerDeliverySummaryController,
+);
+
+deliveryRoutes.get(
   '/admin/:id',
   auth,
   tenant,
@@ -137,15 +146,6 @@ deliveryRoutes.get(
   deliveryOrAdmin,
   validateQuery(deliveryQuerySchema),
   listDeliveriesController,
-);
-
-deliveryRoutes.get(
-  '/admin/summary',
-  auth,
-  tenant,
-  deliveryOrAdmin,
-  validateQuery(deliveryQuerySchema),
-  customerDeliverySummaryController,
 );
 
 // End-of-day: mark stale pending deliveries as missed.

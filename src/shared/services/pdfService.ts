@@ -65,6 +65,7 @@ export interface PdfInvoice {
   orderCredits?: string | number | null;
   totalPayments?: string | number | null;
   totalAdjustments?: string | number | null;
+  totalRefunds?: string | number | null;
   netAmountDue?: string | number | null;
   notes?: string | null;
   isEarlyBilling?: boolean | null;
@@ -202,6 +203,7 @@ interface NormInvoice {
   orderCredits: number;
   totalPayments: number;
   totalAdjustments: number;
+  totalRefunds: number;
   netAmountDue: number;
   notes: string | null;
   isEarlyBilling: boolean;
@@ -237,6 +239,7 @@ function normalize(
     orderCredits: Number(inv.orderCredits ?? 0),
     totalPayments: Number(inv.totalPayments ?? 0),
     totalAdjustments: Number(inv.totalAdjustments ?? 0),
+    totalRefunds: Number(inv.totalRefunds ?? 0),
     netAmountDue: Number(inv.netAmountDue ?? 0),
     notes: inv.notes ?? null,
     isEarlyBilling: inv.isEarlyBilling ?? false,
@@ -311,6 +314,7 @@ function toPdfInvoice(
     orderCredits: inv.orderCredits,
     totalPayments: inv.totalPayments,
     totalAdjustments: inv.totalAdjustments,
+    totalRefunds: inv.totalRefunds,
     netAmountDue: inv.netAmountDue,
     notes: inv.notes,
     isEarlyBilling: inv.isEarlyBilling,
@@ -685,6 +689,9 @@ async function renderPdf(norm: NormInvoice, tenant: PdfTenant | null, opts: PdfO
     drawSummaryRow('Total Charges', fmt(norm.totalCharges));
     if (norm.orderCredits > 0) drawSummaryRow('Order Credits', fmtC(norm.orderCredits), C.credit);
     drawSummaryRow('Payments Received', fmtC(norm.totalPayments), C.credit);
+    if (norm.totalRefunds !== 0) {
+      drawSummaryRow('Refunds', fmtC(norm.totalRefunds), C.credit);
+    }
     if (norm.totalAdjustments !== 0) {
       drawSummaryRow(
         'Adjustments',

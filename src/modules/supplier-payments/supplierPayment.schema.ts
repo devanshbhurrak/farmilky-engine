@@ -17,6 +17,9 @@ export const recordSupplierPaymentSchema = z.object({
   paymentRef: z.string().optional(),
   notes: z.string().optional(),
   settleCollectionIds: z.array(z.string().uuid()).optional(),
+  // Restrict which collections this payment settles (by collection date).
+  fromDate: dateString.optional(),
+  toDate: dateString.optional(),
   description: z.string().optional(),
 });
 

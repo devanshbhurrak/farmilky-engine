@@ -31,6 +31,8 @@ export const orderItemInputSchema = z.object({
   variantId: uuid.optional(),
   // Coerce: JSON numbers may arrive as strings — without this, quantity * price = NaN.
   quantity: z.coerce.number().int().positive(),
+  // Optional admin price override; when omitted the catalogue price is used.
+  price: z.coerce.number().min(0).optional(),
 });
 
 export const adminCreateOrderSchema = z.object({
@@ -93,7 +95,14 @@ export const adminOrderListQuerySchema = z.object({
   page: z.string().optional(),
   limit: z.string().optional(),
   status: orderStatusEnumSchema.optional(),
+  paymentStatus: paymentStatusSchema.optional(),
+  paymentMethod: paymentMethodSchema.optional(),
+  customerId: uuid.optional(),
   search: z.string().max(120).optional(),
+  from: dateString.optional(),
+  to: dateString.optional(),
+  sortBy: z.enum(['createdAt', 'orderDate', 'totalAmount']).optional(),
+  sortOrder: z.enum(['asc', 'desc']).optional(),
 });
 
 export const orderIdParamSchema = z.object({

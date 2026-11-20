@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { and, count, desc, eq, gte, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { db } from '../../shared/db/client.js';
 import type { DBOrTx } from '../../shared/types/index.js';
 import {
@@ -129,21 +129,39 @@ export async function findManifestById(tenantId: string, id: string, dbOrTx: DBO
   );
 }
 
+export interface ManifestListFilters {
+  slot?: ManifestSlot;
+  agentId?: string;
+  status?: ManifestStatus;
+}
+
+function buildManifestConditions(tenantId: string, date: string, filters: ManifestListFilters) {
+  const conditions = [
+    eq(deliveryManifests.tenantId, tenantId),
+    eq(deliveryManifests.manifestDate, date),
+  ];
+  if (filters.slot) conditions.push(eq(deliveryManifests.deliverySlot, filters.slot));
+  if (filters.agentId) conditions.push(eq(deliveryManifests.agentId, filters.agentId));
+  if (filters.status) conditions.push(eq(deliveryManifests.status, filters.status));
+  return conditions;
+}
+
 export async function listManifestsByDate(
   tenantId: string,
   date: string,
-  slot: ManifestSlot | undefined,
+  filters: ManifestListFilters,
+  pagination: { limit: number; offset: number },
   dbOrTx: DBOrTx = db,
 ) {
-  const conditions = [eq(deliveryManifests.tenantId, tenantId), eq(deliveryManifests.manifestDate, date)];
-  if (slot) conditions.push(eq(deliveryManifests.deliverySlot, slot));
   const rows = await (dbOrTx as typeof db)
     .select({ manifest: deliveryManifests, agent: users, area: areas })
     .from(deliveryManifests)
     .leftJoin(users, eq(users.id, deliveryManifests.agentId))
     .leftJoin(areas, eq(areas.id, deliveryManifests.areaId))
-    .where(and(...conditions))
-    .orderBy(areas.name);
+    .where(and(...buildManifestConditions(tenantId, date, filters)))
+    .orderBy(areas.name, deliveryManifests.id)
+    .limit(pagination.limit)
+    .offset(pagination.offset);
   const entries = await listEntriesForManifests(
     rows.map((r) => r.manifest.id),
     dbOrTx,
@@ -162,6 +180,19 @@ export async function listManifestsByDate(
       byManifest.get(r.manifest.id) ?? [],
     ),
   );
+}
+
+export async function countManifestsByDate(
+  tenantId: string,
+  date: string,
+  filters: ManifestListFilters,
+  dbOrTx: DBOrTx = db,
+) {
+  const rows = await (dbOrTx as typeof db)
+    .select({ value: count() })
+    .from(deliveryManifests)
+    .where(and(...buildManifestConditions(tenantId, date, filters)));
+  return rows[0]?.value ?? 0;
 }
 
 export async function findMyToday(

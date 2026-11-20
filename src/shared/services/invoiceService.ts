@@ -69,7 +69,10 @@ export async function getPreviousBalance(
   const prior = await invoiceRepo.findPreviousNonVoid(tenantId, userId, month, year, dbOrTx);
   if (!prior) return 0;
   const net = Number(prior.netAmountDue ?? 0);
-  if (prior.status === 'paid') return Math.max(0, net);
+  if (prior.status === 'paid') {
+    // Carry forward overpayments (negative net) as credit
+    return net;
+  }
   return net;
 }
 
@@ -375,6 +378,7 @@ export async function generateInvoice(
         orderCredits: orderCredits.toFixed(2),
         totalPayments: totalPayments.toFixed(2),
         totalAdjustments: totalAdjustments.toFixed(2),
+        totalRefunds: totalRefunds.toFixed(2),
         netAmountDue: netAmountDue.toFixed(2),
         status,
         isEarlyBilling,
@@ -505,6 +509,7 @@ export async function syncInvoiceStatusAfterPayment(
       orderCredits: orderCredits.toFixed(2),
       totalPayments: totalPayments.toFixed(2),
       totalAdjustments: totalAdjustments.toFixed(2),
+      totalRefunds: totalRefunds.toFixed(2),
       netAmountDue: newNet.toFixed(2),
     };
 

@@ -24,6 +24,38 @@ describe('admin user list validation', () => {
     expect(adminListQuerySchema.safeParse({ sortOrder: 'random' }).success).toBe(false);
   });
 
+  it('accepts customer create flags and rejects negative delivery sequence', () => {
+    const create = adminCreateUserSchema.safeParse({
+      name: 'Customer',
+      phone: '9000000003',
+      password: 'Password123',
+      role: 'customer',
+      isActive: false,
+      deliverySequence: 0,
+    });
+    const negative = adminCreateUserSchema.safeParse({
+      name: 'Customer',
+      phone: '9000000004',
+      password: 'Password123',
+      role: 'customer',
+      deliverySequence: -1,
+    });
+
+    expect(create.success).toBe(true);
+    expect(negative.success).toBe(false);
+  });
+
+  it('accepts nulls for clearing customer email and delivery config', () => {
+    const result = adminUpdateUserSchema.safeParse({
+      email: null,
+      assignedAreaId: null,
+      deliverySequence: null,
+      isActive: false,
+    });
+
+    expect(result.success).toBe(true);
+  });
+
   it('validates customer addresses and accepts empty values for clearing', () => {
     const create = adminCreateUserSchema.safeParse({
       name: 'Customer',

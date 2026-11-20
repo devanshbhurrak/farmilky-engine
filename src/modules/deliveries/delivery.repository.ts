@@ -85,6 +85,18 @@ export async function deleteDeliveryItems(
   return tx(dbOrTx).delete(deliveryItems).where(eq(deliveryItems.deliveryId, deliveryId));
 }
 
+export async function findDeliveryItemsByDeliveryIds(
+  deliveryIds: string[],
+  dbOrTx: DBOrTx = db,
+) {
+  if (deliveryIds.length === 0) return [];
+  return tx(dbOrTx)
+    .select()
+    .from(deliveryItems)
+    .where(inArray(deliveryItems.deliveryId, deliveryIds))
+    .orderBy(asc(deliveryItems.id));
+}
+
 export async function findDeliveryById(tenantId: string, id: string, dbOrTx: DBOrTx = db) {
   const rows = await tx(dbOrTx)
     .select()
@@ -92,6 +104,33 @@ export async function findDeliveryById(tenantId: string, id: string, dbOrTx: DBO
     .where(and(eq(deliveries.tenantId, tenantId), eq(deliveries.id, id), ACTIVE))
     .limit(1);
   return rows[0] ?? null;
+}
+
+/**
+ * Serialize concurrent outcome recordings for the same subscription/order.
+ *
+ * Two simultaneous submissions for one reference/date/slot would otherwise
+ * both observe "no existing delivery" and create duplicate charges.
+ */
+export async function lockReferenceRow(
+  tenantId: string,
+  referenceType: 'subscription' | 'order',
+  referenceId: string,
+  dbOrTx: DBOrTx = db,
+) {
+  if (referenceType === 'subscription') {
+    await tx(dbOrTx)
+      .select({ id: subscriptions.id })
+      .from(subscriptions)
+      .where(and(eq(subscriptions.tenantId, tenantId), eq(subscriptions.id, referenceId)))
+      .for('update');
+  } else {
+    await tx(dbOrTx)
+      .select({ id: orders.id })
+      .from(orders)
+      .where(and(eq(orders.tenantId, tenantId), eq(orders.id, referenceId)))
+      .for('update');
+  }
 }
 
 export async function findDeliveryByIdempotencyKey(

@@ -2,6 +2,17 @@ import { sql } from 'drizzle-orm';
 import { db } from '../../shared/db/client.js';
 import { istToday, toDateOnlyString } from '../../shared/utils/dateUtils.js';
 
+/**
+ * `db.execute` returns `{ rows }` on node-postgres / neon-serverless and a
+ * plain array on HTTP drivers. Normalize both so reporting never silently
+ * reads `undefined` and reports zeroes.
+ */
+function rowsOf<T>(result: unknown): T[] {
+  if (Array.isArray(result)) return result as T[];
+  const maybe = result as { rows?: T[] } | null | undefined;
+  return Array.isArray(maybe?.rows) ? maybe!.rows! : [];
+}
+
 function monthStartStr(now: Date): string {
   const mm = String(now.getMonth() + 1).padStart(2, '0');
   return `${now.getFullYear()}-${mm}-01`;
@@ -23,32 +34,36 @@ interface StatsRow {
 export async function getAdminStats(tenantId: string): Promise<StatsRow> {
   const today = toDateOnlyString(istToday());
   const monthStart = monthStartStr(new Date());
-  const rows = (await db.execute(sql`
+  const rows = rowsOf<StatsRow>(await db.execute(sql`
     SELECT
       (SELECT count(*)::int FROM users
         WHERE tenant_id = ${tenantId} AND role = 'customer' AND deleted_at IS NULL) AS total_customers,
       (SELECT count(*)::int FROM orders
         WHERE tenant_id = ${tenantId} AND order_status <> 'cancelled') AS total_orders,
-      (SELECT COALESCE(SUM(amount), 0)::float8 FROM transactions
-        WHERE tenant_id = ${tenantId} AND txn_type IN ('delivery', 'order')
-          AND entry_type = 'debit' AND status = 'active') AS total_revenue,
+      (SELECT COALESCE(SUM(t.amount), 0)::float8 FROM transactions t
+        WHERE t.tenant_id = ${tenantId} AND t.txn_type IN ('delivery', 'order')
+          AND t.entry_type = 'debit' AND t.status = 'active'
+          AND NOT EXISTS (SELECT 1 FROM transactions r WHERE r.voided_by_txn_id = t.id)
+      ) AS total_revenue,
       (SELECT count(*)::int FROM subscriptions
         WHERE tenant_id = ${tenantId} AND status = 'active') AS active_subscriptions,
       (SELECT count(*)::int FROM subscription_deliveries
         WHERE tenant_id = ${tenantId} AND delivery_date = ${today}) AS today_deliveries,
       (SELECT count(*)::int FROM subscription_deliveries
         WHERE tenant_id = ${tenantId} AND delivery_date = ${today} AND status = 'delivered') AS today_delivered,
-      (SELECT COALESCE(SUM(amount), 0)::float8 FROM transactions
-        WHERE tenant_id = ${tenantId} AND txn_type IN ('delivery', 'order')
-          AND entry_type = 'debit' AND status = 'active'
-          AND effective_date >= ${monthStart}) AS monthly_revenue,
+      (SELECT COALESCE(SUM(t.amount), 0)::float8 FROM transactions t
+        WHERE t.tenant_id = ${tenantId} AND t.txn_type IN ('delivery', 'order')
+          AND t.entry_type = 'debit' AND t.status = 'active'
+          AND t.effective_date >= ${monthStart}
+          AND NOT EXISTS (SELECT 1 FROM transactions r WHERE r.voided_by_txn_id = t.id)
+      ) AS monthly_revenue,
       (SELECT count(*)::int FROM users
         WHERE tenant_id = ${tenantId} AND role = 'customer' AND deleted_at IS NULL
           AND account_balance > 0) AS pending_payments,
       (SELECT COALESCE(SUM(account_balance), 0)::float8 FROM users
         WHERE tenant_id = ${tenantId} AND role = 'customer' AND deleted_at IS NULL
           AND account_balance > 0) AS pending_amount
-  `)) as unknown as StatsRow[];
+  `));
   const r = rows[0];
   if (!r) {
     return {
@@ -79,7 +94,7 @@ export async function getAdminStats(tenantId: string): Promise<StatsRow> {
 /** GET /delivery-stats — monthly delivered qty + monthly milk collected. */
 export async function getDeliveryStats(tenantId: string) {
   const monthStart = monthStartStr(new Date());
-  const rows = (await db.execute(sql`
+  const rows = rowsOf<{ delivered_qty: number; milk_qty: number }>(await db.execute(sql`
     SELECT
       (SELECT COALESCE(SUM(actual_quantity), 0)::float8 FROM subscription_deliveries
         WHERE tenant_id = ${tenantId} AND delivery_date >= ${monthStart}
@@ -87,7 +102,7 @@ export async function getDeliveryStats(tenantId: string) {
       (SELECT COALESCE(SUM(actual_qty), 0)::float8 FROM milk_collections
         WHERE tenant_id = ${tenantId} AND collection_date >= ${monthStart}
           AND status = 'confirmed') AS milk_qty
-  `)) as unknown as Array<{ delivered_qty: number; milk_qty: number }>;
+  `));
   const r = rows[0] ?? { delivered_qty: 0, milk_qty: 0 };
   return {
     monthly: {
@@ -126,7 +141,7 @@ export async function getDeliveryPerformance(tenantId: string, days = 7) {
   since.setHours(0, 0, 0, 0);
   const sinceStr = toDateOnlyString(since);
 
-  const [agentRows, areaRows, complaintRows, returnRows] = await Promise.all([
+  const [agentResult, areaResult, complaintResult, returnResult] = await Promise.all([
     db.execute(sql`
       SELECT u.id AS agent_id, u.name AS agent_name, u.phone AS agent_phone,
         COUNT(me.id)::int AS total_entries,
@@ -143,7 +158,7 @@ export async function getDeliveryPerformance(tenantId: string, days = 7) {
       GROUP BY u.id, u.name, u.phone
       ORDER BY success_rate DESC
       LIMIT 20
-    `) as unknown as AgentStat[],
+    `),
     db.execute(sql`
       SELECT a.id AS area_id, a.name AS area_name,
         COUNT(me.id)::int AS total_entries,
@@ -159,16 +174,20 @@ export async function getDeliveryPerformance(tenantId: string, days = 7) {
       WHERE me.tenant_id = ${tenantId} AND m.manifest_date >= ${sinceStr}
       GROUP BY a.id, a.name
       ORDER BY success_rate DESC
-    `) as unknown as AreaStat[],
+    `),
     db.execute(sql`
       SELECT count(*)::int AS total FROM complaints
       WHERE tenant_id = ${tenantId} AND status = 'open'
-    `) as unknown as Array<{ total: number }>,
+    `),
     db.execute(sql`
       SELECT count(*)::int AS total FROM returns
       WHERE tenant_id = ${tenantId} AND status = 'requested'
-    `) as unknown as Array<{ total: number }>,
+    `),
   ]);
+  const agentRows = rowsOf<AgentStat>(agentResult);
+  const areaRows = rowsOf<AreaStat>(areaResult);
+  const complaintRows = rowsOf<{ total: number }>(complaintResult);
+  const returnRows = rowsOf<{ total: number }>(returnResult);
 
   return {
     days: clamped,
@@ -183,30 +202,40 @@ export async function getDeliveryPerformance(tenantId: string, days = 7) {
 export async function getProfitStats(tenantId: string) {
   const today = toDateOnlyString(istToday());
   const monthStart = monthStartStr(new Date());
-  const rows = (await db.execute(sql`
-    SELECT
-      (SELECT COALESCE(SUM(amount), 0)::float8 FROM transactions
-        WHERE tenant_id = ${tenantId} AND party_type = 'customer'
-          AND txn_type IN ('delivery', 'order') AND entry_type = 'debit'
-          AND status = 'active' AND effective_date = ${today}) AS today_revenue,
-      (SELECT COALESCE(SUM(amount), 0)::float8 FROM transactions
-        WHERE tenant_id = ${tenantId} AND party_type = 'customer'
-          AND txn_type IN ('delivery', 'order') AND entry_type = 'debit'
-          AND status = 'active' AND effective_date >= ${monthStart}) AS month_revenue,
-      (SELECT COALESCE(SUM(amount), 0)::float8 FROM transactions
-        WHERE tenant_id = ${tenantId} AND party_type = 'business'
-          AND txn_type = 'expense' AND status = 'active'
-          AND effective_date = ${today}) AS today_expenses,
-      (SELECT COALESCE(SUM(amount), 0)::float8 FROM transactions
-        WHERE tenant_id = ${tenantId} AND party_type = 'business'
-          AND txn_type = 'expense' AND status = 'active'
-          AND effective_date >= ${monthStart}) AS month_expenses
-  `)) as unknown as Array<{
+  const rows = rowsOf<{
     today_revenue: number;
     month_revenue: number;
     today_expenses: number;
     month_expenses: number;
-  }>;
+  }>(await db.execute(sql`
+    SELECT
+      (SELECT COALESCE(SUM(t.amount), 0)::float8 FROM transactions t
+        WHERE t.tenant_id = ${tenantId} AND t.party_type = 'customer'
+          AND t.txn_type IN ('delivery', 'order')
+          AND t.entry_type = 'debit' AND t.status = 'active'
+          AND t.effective_date = ${today}
+          AND NOT EXISTS (SELECT 1 FROM transactions r WHERE r.voided_by_txn_id = t.id)
+      ) AS today_revenue,
+      (SELECT COALESCE(SUM(t.amount), 0)::float8 FROM transactions t
+        WHERE t.tenant_id = ${tenantId} AND t.party_type = 'customer'
+          AND t.txn_type IN ('delivery', 'order')
+          AND t.entry_type = 'debit' AND t.status = 'active'
+          AND t.effective_date >= ${monthStart}
+          AND NOT EXISTS (SELECT 1 FROM transactions r WHERE r.voided_by_txn_id = t.id)
+      ) AS month_revenue,
+      (SELECT COALESCE(SUM(t.amount), 0)::float8 FROM transactions t
+        WHERE t.tenant_id = ${tenantId} AND t.party_type = 'business'
+          AND t.txn_type = 'expense' AND t.entry_type = 'debit' AND t.status = 'active'
+          AND t.effective_date = ${today}
+          AND NOT EXISTS (SELECT 1 FROM transactions r WHERE r.voided_by_txn_id = t.id)
+      ) AS today_expenses,
+      (SELECT COALESCE(SUM(t.amount), 0)::float8 FROM transactions t
+        WHERE t.tenant_id = ${tenantId} AND t.party_type = 'business'
+          AND t.txn_type = 'expense' AND t.entry_type = 'debit' AND t.status = 'active'
+          AND t.effective_date >= ${monthStart}
+          AND NOT EXISTS (SELECT 1 FROM transactions r WHERE r.voided_by_txn_id = t.id)
+      ) AS month_expenses
+  `));
   const r = rows[0] ?? { today_revenue: 0, month_revenue: 0, today_expenses: 0, month_expenses: 0 };
   const todayRevenue = Number(r.today_revenue ?? 0);
   const monthRevenue = Number(r.month_revenue ?? 0);
