@@ -583,6 +583,9 @@ export async function recordDeliveryOutcome(
             const otherSlots = slotConfig.filter((sc) => sc.slot !== currentSlot);
             for (const osc of otherSlots) {
               const otherDel = await findDeliveryByReference(tenantId, 'subscription', sub.id, input.deliveryDate, osc.slot, t);
+              // In multi-slot subscriptions, the date schedule can advance ONLY when all slots
+              // have been handled. If the other slot's delivery hasn't been created yet or is still
+              // pending, do not advance the date.
               if (!otherDel || otherDel.status === 'pending') {
                 canAdvance = false;
                 break;
@@ -597,45 +600,68 @@ export async function recordDeliveryOutcome(
         }
       }
       // ---- delivery-time payment & targeted settlement ----
-      if (finalAmount > 0 && input.paymentReceived && input.paymentReceived.amount > 0) {
-        // Re-recording a paid delivery must not collect the same money twice.
+      if (input.paymentReceived && input.paymentReceived.amount > 0) {
+        const payAmount = round2(num(input.paymentReceived.amount));
         const existingPayments = await findActiveCreditTransactionsForDelivery(
           tenantId,
           'delivery',
           delivery.id,
           t,
         );
+
+        let paymentTxn: any = null;
         if (existingPayments.length > 0) {
-          throw new AppError('A payment is already recorded for this delivery', 409);
+          // If a payment already exists for this delivery:
+          // Check if the amount or method matches. If the payment details were modified,
+          // void the previous payment so the updated payment can be cleanly recorded.
+          const prevPay = existingPayments[0];
+          const prevAmount = round2(Number(prevPay.amount));
+          const newMethod = input.paymentReceived.paymentMethod ?? 'cash';
+          if (prevAmount === payAmount && prevPay.paymentMethod === newMethod) {
+            // Identical payment already recorded (e.g. idempotent retry or same payment retained)
+            paymentTxn = prevPay;
+          } else {
+            // Void previous payment and replace with updated payment
+            await transactionService.voidTransaction(
+              prevPay.id,
+              tenantId,
+              'Delivery payment modified upon re-recording',
+              actorId,
+              t,
+            );
+          }
         }
-        const payAmount = round2(num(input.paymentReceived.amount));
-        const paymentTxn = await transactionService.createTransaction(
-          {
-            tenantId,
-            partyType: 'customer',
-            partyId: input.customerId,
-            txnType: 'payment',
-            entryType: 'credit',
-            amount: payAmount,
-            effectiveDate: input.deliveryDate,
-            referenceType: 'delivery',
-            referenceId: delivery.id,
-            paymentMethod: (input.paymentReceived.paymentMethod ?? 'cash') as any,
-            paymentRef: input.paymentReceived.paymentRef ?? null,
-            receivedDate: input.deliveryDate,
-            description: `Payment for delivery ${input.deliveryDate}`,
-            createdById: actorId,
-          },
-          t,
-        );
 
-        if (!transactionId) {
-          throw new AppError('Delivery debit transaction is missing; cannot allocate payment', 500);
+        if (!paymentTxn) {
+          paymentTxn = await transactionService.createTransaction(
+            {
+              tenantId,
+              partyType: 'customer',
+              partyId: input.customerId,
+              txnType: 'payment',
+              entryType: 'credit',
+              amount: payAmount,
+              effectiveDate: input.deliveryDate,
+              referenceType: 'delivery',
+              referenceId: delivery.id,
+              paymentMethod: (input.paymentReceived.paymentMethod ?? 'cash') as any,
+              paymentRef: input.paymentReceived.paymentRef ?? null,
+              receivedDate: input.deliveryDate,
+              description: `Payment for delivery ${input.deliveryDate}`,
+              createdById: actorId,
+            },
+            t,
+          );
         }
-        const { settlementService } = await import('../transactions/settlement.service.js');
-        await settlementService.allocateTargeted(tenantId, paymentTxn.id, transactionId, payAmount, t);
 
-        const initialStatus = payAmount >= finalAmount ? 'paid' : 'partially_paid';
+        if (transactionId && finalAmount > 0) {
+          const { settlementService } = await import('../transactions/settlement.service.js');
+          await settlementService.allocateTargeted(tenantId, paymentTxn.id, transactionId, Math.min(payAmount, finalAmount), t);
+        }
+
+        const initialStatus = finalAmount > 0
+          ? (payAmount >= finalAmount ? 'paid' : 'partially_paid')
+          : 'paid';
         await updateDeliveryOptimistic(
           tenantId,
           delivery.id,
@@ -643,6 +669,29 @@ export async function recordDeliveryOutcome(
           num(delivery.version),
           t,
         );
+      } else if (existing && transactionId && finalAmount > 0) {
+        // If no new payment was received in the payload, but an existing active payment is already attached to this delivery,
+        // target the existing payment to the new debit transaction.
+        const existingPayments = await findActiveCreditTransactionsForDelivery(
+          tenantId,
+          'delivery',
+          delivery.id,
+          t,
+        );
+        if (existingPayments.length > 0) {
+          const prevPay = existingPayments[0];
+          const payAmount = round2(Number(prevPay.amount));
+          const { settlementService } = await import('../transactions/settlement.service.js');
+          await settlementService.allocateTargeted(tenantId, prevPay.id, transactionId, Math.min(payAmount, finalAmount), t);
+          const initialStatus = payAmount >= finalAmount ? 'paid' : 'partially_paid';
+          await updateDeliveryOptimistic(
+            tenantId,
+            delivery.id,
+            { paymentStatus: initialStatus, updatedAt: new Date() },
+            num(delivery.version),
+            t,
+          );
+        }
       }
     }
 
@@ -823,6 +872,15 @@ export async function cancelDelivery(
           await restoreStock(tenantId, null, null, num(existing.actualQuantity ?? 0), t);
         }
       }
+      // If there were any active payments recorded against this delivery, voiding the debit reversed their settlements.
+      // Re-allocate those active credits FIFO across the customer's other open debits.
+      const existingPayments = await findActiveCreditTransactionsForDelivery(tenantId, 'delivery', deliveryId, t);
+      if (existingPayments.length > 0) {
+        const { settlementService } = await import('../transactions/settlement.service.js');
+        for (const payment of existingPayments) {
+          await settlementService.allocateFifo(tenantId, payment.id, t);
+        }
+      }
     }
     const updated = await updateDeliveryOptimistic(
       tenantId,
@@ -842,6 +900,12 @@ export async function cancelDelivery(
     );
     if (!updated) throw new AppError('Delivery was concurrently modified', 409);
     const cancelledFound = await findDeliveryWithItems(tenantId, deliveryId, t);
+    if (chargeable) {
+      void import('../invoices/invoice.service.js').then((mod) =>
+        (mod as { syncInvoiceStatusAfterPayment?: (a: string, b: string, c?: string) => unknown })
+          .syncInvoiceStatusAfterPayment?.(tenantId, existing.customerId, existing.deliveryDate),
+      );
+    }
     return { delivery: cancelledFound!.delivery, items: cancelledFound!.items, reversed: chargeable };
   };
   return tx ? await run(tx) : await withTransaction(run);

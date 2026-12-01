@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import type { HonoEnv } from '../../shared/types/index.js';
 import { adminOnly } from '../../shared/middleware/adminOnly.js';
 import { auth } from '../../shared/middleware/auth.js';
+import { idempotency } from '../../shared/middleware/idempotency.js';
 import { tenant } from '../../shared/middleware/tenant.js';
 import { validateBody, validateParams, validateQuery } from '../../shared/middleware/validate.js';
 import {
@@ -94,6 +95,7 @@ userRoutes.post(
   auth,
   tenant,
   adminOnly,
+  idempotency,
   validateParams(userIdParamSchema),
   validateBody(userAdjustmentSchema),
   createUserAdjustment,

@@ -396,6 +396,8 @@ export async function updateOrderAdmin(
   const run = async (t: DrizzleTx) => {
     const order = await findOrderById(tenantId, orderId, t);
     if (!order) throw new AppError('Order not found', 404);
+    let syncUserId: string | null = null;
+    let syncDate: string | undefined;
     const patch: UpdateOrderPatch = {};
     if (input.paymentStatus !== undefined) patch.paymentStatus = input.paymentStatus;
     if (input.paymentMethod !== undefined) patch.paymentMethod = input.paymentMethod;
@@ -415,8 +417,20 @@ export async function updateOrderAdmin(
     }
     if (input.status !== undefined && input.status !== order.orderStatus) {
       if (input.status === 'cancelled') {
-        if (order.orderStatus !== 'placed' && order.orderStatus !== 'confirmed') {
-          throw new AppError('Only placed or confirmed orders can be cancelled', 409);
+        if (order.orderStatus === 'delivered') {
+          // If the order was already delivered and charged, void the debit transaction to restore customer balance
+          await transactionService.voidTransactionByRef(
+            orderId,
+            'order',
+            tenantId,
+            'Order cancelled by admin after delivery',
+            actorId,
+            t,
+          );
+          syncUserId = order.userId;
+          syncDate = order.deliveryDate ?? toDateOnlyString(new Date());
+        } else if (order.orderStatus !== 'placed' && order.orderStatus !== 'confirmed') {
+          throw new AppError('Only placed, confirmed, or delivered orders can be cancelled', 409);
         }
         await restoreStock(tenantId, order.id, t);
         patch.orderStatus = 'cancelled';
@@ -449,6 +463,8 @@ export async function updateOrderAdmin(
               },
               t,
             );
+            syncUserId = order.userId;
+            syncDate = toDateOnlyString(new Date());
           }
         }
       } else {
@@ -457,6 +473,12 @@ export async function updateOrderAdmin(
     }
     const updated = await updateOrderRow(tenantId, orderId, patch, t);
     if (!updated) throw new AppError('Order not found', 404);
+    if (syncUserId) {
+      void import('../invoices/invoice.service.js').then((mod) =>
+        (mod as { syncInvoiceStatusAfterPayment?: (a: string, b: string, c?: string) => unknown })
+          .syncInvoiceStatusAfterPayment?.(tenantId, syncUserId!, syncDate),
+      );
+    }
     return updated;
   };
   if (tx) return run(tx);

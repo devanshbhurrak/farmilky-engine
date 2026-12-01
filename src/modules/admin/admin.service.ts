@@ -47,10 +47,20 @@ export async function getAdminStats(tenantId: string): Promise<StatsRow> {
       ) AS total_revenue,
       (SELECT count(*)::int FROM subscriptions
         WHERE tenant_id = ${tenantId} AND status = 'active') AS active_subscriptions,
-      (SELECT count(*)::int FROM subscription_deliveries
-        WHERE tenant_id = ${tenantId} AND delivery_date = ${today}) AS today_deliveries,
-      (SELECT count(*)::int FROM subscription_deliveries
-        WHERE tenant_id = ${tenantId} AND delivery_date = ${today} AND status = 'delivered') AS today_delivered,
+      (SELECT count(*)::int FROM (
+        SELECT id FROM deliveries
+        WHERE tenant_id = ${tenantId} AND delivery_date = ${today} AND deleted_at IS NULL
+        UNION
+        SELECT id FROM subscription_deliveries
+        WHERE tenant_id = ${tenantId} AND delivery_date = ${today}
+      ) d_today) AS today_deliveries,
+      (SELECT count(*)::int FROM (
+        SELECT id FROM deliveries
+        WHERE tenant_id = ${tenantId} AND delivery_date = ${today} AND status = 'delivered' AND deleted_at IS NULL
+        UNION
+        SELECT id FROM subscription_deliveries
+        WHERE tenant_id = ${tenantId} AND delivery_date = ${today} AND status = 'delivered'
+      ) d_deliv) AS today_delivered,
       (SELECT COALESCE(SUM(t.amount), 0)::float8 FROM transactions t
         WHERE t.tenant_id = ${tenantId} AND t.txn_type IN ('delivery', 'order')
           AND t.entry_type = 'debit' AND t.status = 'active'
@@ -96,9 +106,23 @@ export async function getDeliveryStats(tenantId: string) {
   const monthStart = monthStartStr(new Date());
   const rows = rowsOf<{ delivered_qty: number; milk_qty: number }>(await db.execute(sql`
     SELECT
-      (SELECT COALESCE(SUM(actual_quantity), 0)::float8 FROM subscription_deliveries
+      (SELECT COALESCE(SUM(delivered_qty), 0)::float8 FROM (
+        SELECT COALESCE(SUM(actual_quantity), 0)::float8 AS delivered_qty FROM deliveries
         WHERE tenant_id = ${tenantId} AND delivery_date >= ${monthStart}
-          AND status = 'delivered') AS delivered_qty,
+          AND status = 'delivered' AND deleted_at IS NULL
+        UNION ALL
+        SELECT COALESCE(SUM(actual_quantity), 0)::float8 AS delivered_qty FROM subscription_deliveries
+        WHERE tenant_id = ${tenantId} AND delivery_date >= ${monthStart}
+          AND status = 'delivered'
+          AND NOT EXISTS (
+            SELECT 1 FROM deliveries d
+            WHERE d.tenant_id = ${tenantId}
+              AND d.reference_id = subscription_deliveries.subscription_id
+              AND d.delivery_date = subscription_deliveries.delivery_date
+              AND d.delivery_slot = subscription_deliveries.delivery_slot
+              AND d.status = 'delivered'
+          )
+      ) d_all) AS delivered_qty,
       (SELECT COALESCE(SUM(actual_qty), 0)::float8 FROM milk_collections
         WHERE tenant_id = ${tenantId} AND collection_date >= ${monthStart}
           AND status = 'confirmed') AS milk_qty

@@ -45,16 +45,41 @@ export const adjustmentCategorySchema = z.enum([
   'other',
 ]);
 
-export const adjustmentSchema = z.object({
-  amount: z.number().positive(),
-  entryType: z.enum(['debit', 'credit']),
-  category: adjustmentCategorySchema.default('other'),
-  effectiveDate: dateString
-    .optional()
-    .transform((v) => v ?? todayString()),
-  description: z.string().min(1, 'description is required'),
-  notes: z.string().optional(),
-});
+export const adjustmentSchema = z
+  .object({
+    amount: z.number().positive(),
+    entryType: z.enum(['debit', 'credit']).optional(),
+    // Accepted as alias from frontend forms
+    type: z.enum(['debit', 'credit', 'debit_adjustment', 'credit_adjustment']).optional(),
+    category: adjustmentCategorySchema.default('other'),
+    effectiveDate: dateString.optional(),
+    // Accepted as alias from frontend forms
+    date: dateString.optional(),
+    description: z.string().optional(),
+    notes: z.string().optional(),
+  })
+  .transform((data) => {
+    let resolvedEntryType: 'debit' | 'credit' = 'credit';
+    if (data.entryType) {
+      resolvedEntryType = data.entryType;
+    } else if (data.type) {
+      resolvedEntryType = data.type.includes('debit') ? 'debit' : 'credit';
+    }
+    const resolvedDate = data.effectiveDate ?? data.date ?? todayString();
+    const resolvedDesc =
+      data.description?.trim() ||
+      data.notes?.trim() ||
+      `Supplier ${resolvedEntryType} adjustment (${data.category})`;
+
+    return {
+      amount: data.amount,
+      entryType: resolvedEntryType,
+      category: data.category,
+      effectiveDate: resolvedDate,
+      description: resolvedDesc,
+      notes: data.notes,
+    };
+  });
 
 export const deleteAdjustmentSchema = z.object({
   void_reason: z.string().min(1, 'void_reason is required'),

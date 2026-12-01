@@ -148,7 +148,7 @@ export async function updateStatus(
       );
     }
 
-    let refundTransaction: unknown = null;
+    let refundTransaction: any = null;
     if (needsRefund && refundAmount !== undefined) {
       const effectiveDate = toDateOnlyString(istToday());
       refundTransaction = await transactionService.createTransaction(
@@ -167,6 +167,9 @@ export async function updateStatus(
         },
         t,
       );
+      // Allocate the refund credit FIFO across open customer debits
+      const { settlementService } = await import('../transactions/settlement.service.js');
+      await settlementService.allocateFifo(tenantId, refundTransaction.id, t);
       syncUserId = order.userId;
       syncDate = effectiveDate;
     }

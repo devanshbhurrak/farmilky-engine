@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { adminOnly } from '../../shared/middleware/adminOnly.js';
 import { auth } from '../../shared/middleware/auth.js';
+import { idempotency } from '../../shared/middleware/idempotency.js';
 import { tenant } from '../../shared/middleware/tenant.js';
 import { validateBody, validateParams, validateQuery } from '../../shared/middleware/validate.js';
 import type { HonoEnv } from '../../shared/types/index.js';
@@ -51,6 +52,7 @@ supplierPaymentRoutes.post(
   auth,
   tenant,
   adminOnly,
+  idempotency,
   validateBody(recordSupplierPaymentSchema),
   recordSupplierPaymentController,
 );

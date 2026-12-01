@@ -156,6 +156,13 @@ export class TransactionService {
       // Auditable settlement reversal
       const { settlementService } = await import('./settlement.service.js');
       await settlementService.reverseSettlementsForTxn(tenantId, txnId, reversal.id, reason, t);
+
+      if (original.partyType === 'customer' && original.partyId) {
+        void import('../invoices/invoice.service.js').then((mod) =>
+          (mod as { syncInvoiceStatusAfterPayment?: (a: string, b: string, c?: string) => unknown })
+            .syncInvoiceStatusAfterPayment?.(tenantId, original.partyId!, original.effectiveDate),
+        );
+      }
       return reversal;
     };
     if (tx) return run(tx);
@@ -258,6 +265,13 @@ export class TransactionService {
       // Auditable settlement reversal
       const { settlementService } = await import('./settlement.service.js');
       await settlementService.reverseSettlementsForTxn(tenantId, txnId, reversal.id, reason, t);
+
+      if (original.partyType === 'customer' && original.partyId) {
+        void import('../invoices/invoice.service.js').then((mod) =>
+          (mod as { syncInvoiceStatusAfterPayment?: (a: string, b: string, c?: string) => unknown })
+            .syncInvoiceStatusAfterPayment?.(tenantId, original.partyId!, original.effectiveDate),
+        );
+      }
       return reversal;
     };
     if (tx) return run(tx);

@@ -12,6 +12,7 @@ import {
 } from '../../../modules/manifests/manifest.repository.js';
 import { recordDeliveryOutcome as recordSubscriptionOutcome } from '../../../modules/subscriptions/subscription.service.js';
 import { recordDeliveryOutcome as recordOrderOutcome } from '../../../modules/orders/order.service.js';
+import { auditAndReconcileBalances } from '../../services/balanceAudit.js';
 
 async function listActiveTenantIds(): Promise<string[]> {
   const rows = await db
@@ -82,6 +83,19 @@ async function processEndOfDayTenant(tenantId: string): Promise<void> {
       } catch (err) {
         logger.error({ err, tenantId, manifestId: row.manifest.id }, 'end-of-day: manifest failed');
       }
+    }
+
+    // Auto-audit and reconcile party balances against the ledger at end of day
+    try {
+      const auditResult = await auditAndReconcileBalances(tenantId, { repair: true });
+      if (auditResult.driftsFound.length > 0) {
+        logger.warn(
+          { tenantId, drifts: auditResult.driftsFound.length, repaired: auditResult.repairedCount },
+          '[EndOfDay] Repaired balance drifts',
+        );
+      }
+    } catch (auditErr) {
+      logger.error({ err: auditErr, tenantId }, 'end-of-day: balance audit failed');
     }
   } finally {
     await db.execute(sql`SELECT set_config('app.tenant_id', '', false)`).catch(() => undefined);

@@ -345,6 +345,7 @@ export async function updateCollection(
 
 export async function getTodayShift(tenantId: string, dbOrTx: DBOrTx = db) {
   const today = toDateOnlyString(istToday());
+  await generateCollections(tenantId, today, undefined, dbOrTx as DrizzleTx);
   const rows = await listCollectionsByDate(tenantId, today, dbOrTx);
   const result = {
     morning: { confirmed: 0, total: 0, qty: 0, amount: 0 },
