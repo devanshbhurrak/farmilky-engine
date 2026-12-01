@@ -22,6 +22,7 @@ import {
 import { decrementVariantStock, resolvePrice } from '../products/product.service.js';
 import { decrementProductStockRow, findOrderItemsForBoard, incrementProductStockRow, type Order } from '../orders/order.repository.js';
 import { getTenantSettings } from '../tenants/tenant.settings.js';
+import { findUserById } from '../users/user.repository.js';
 import { transactionService } from '../transactions/transaction.service.js';
 import { sumActiveByParty } from '../transactions/transaction.repository.js';
 import {
@@ -1507,14 +1508,26 @@ export async function getSubscriptionById(
 ) {
   const sub = await loadSubscription(tenantId, subscriptionId, dbOrTx);
   assertOwnerOrAdmin(sub, requester.id, requester.isAdmin);
-  const [slots, deliveries, changes] = await Promise.all([
+  const [slots, deliveries, changes, product, customer] = await Promise.all([
     listSubscriptionSlots(tenantId, subscriptionId, dbOrTx),
     listDeliveriesBySubscription(tenantId, subscriptionId, dbOrTx),
     listSubscriptionChanges(tenantId, subscriptionId, dbOrTx),
+    findProductById(tenantId, sub.productId, dbOrTx),
+    findUserById(sub.userId, tenantId, dbOrTx),
   ]);
   // Compute pending amount (customer outstanding balance)
   const pendingAmount = await sumActiveByParty(tenantId, 'customer', sub.userId, dbOrTx);
-  return { ...sub, slots, deliveries, changes, pendingAmount };
+  return {
+    ...sub,
+    productName: product?.name ?? null,
+    customerName: customer?.name ?? null,
+    customerPhone: customer?.phone ?? null,
+    customerEmail: customer?.email ?? null,
+    slots,
+    deliveries,
+    changes,
+    pendingAmount,
+  };
 }
 
 export async function assertSubscriptionAccess(
@@ -1564,6 +1577,7 @@ export async function listSubscriptionsAdminService(
     customerName: item.customerName,
     customerPhone: item.customerPhone,
     customerEmail: item.customerEmail,
+    productName: item.productName,
     pendingAmount: pendingAmounts.get(item.subscription.userId) ?? 0,
   }));
   return { items: itemsWithPending, total };

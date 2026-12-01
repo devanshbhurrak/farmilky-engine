@@ -213,7 +213,7 @@ export async function listSubscriptionsAdmin(
   if (filters.search?.trim()) {
     const q = `%${filters.search.trim()}%`;
     conditions.push(
-      or(ilike(users.name, q), ilike(users.phone, q), ilike(users.email, q))!,
+      or(ilike(users.name, q), ilike(users.phone, q), ilike(users.email, q), ilike(products.name, q))!,
     );
   }
   const sortColumn =
@@ -228,9 +228,11 @@ export async function listSubscriptionsAdmin(
       customerName: users.name,
       customerPhone: users.phone,
       customerEmail: users.email,
+      productName: products.name,
     })
     .from(subscriptions)
     .leftJoin(users, eq(users.id, subscriptions.userId))
+    .leftJoin(products, eq(products.id, subscriptions.productId))
     .where(and(...conditions))
     .orderBy(pagination.sortOrder === 'asc' ? asc(sortColumn) : desc(sortColumn))
     .limit(pagination.limit)
@@ -254,13 +256,14 @@ export async function countSubscriptionsAdmin(
   if (filters.search?.trim()) {
     const q = `%${filters.search.trim()}%`;
     conditions.push(
-      or(ilike(users.name, q), ilike(users.phone, q), ilike(users.email, q))!,
+      or(ilike(users.name, q), ilike(users.phone, q), ilike(users.email, q), ilike(products.name, q))!,
     );
   }
   const rows = await (dbOrTx as typeof db)
     .select({ value: count() })
     .from(subscriptions)
     .leftJoin(users, eq(users.id, subscriptions.userId))
+    .leftJoin(products, eq(products.id, subscriptions.productId))
     .where(and(...conditions));
   return rows[0]?.value ?? 0;
 }
