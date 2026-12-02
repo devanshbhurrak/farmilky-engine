@@ -1032,23 +1032,22 @@ async function decrementStock(
   t: DrizzleTx,
 ): Promise<void> {
   if (!(qty > 0)) return;
-  if (variantId) {
-    try {
-      await decrementVariantStock(tenantId, variantId, qty, t);
-    } catch (err) {
-      if (err instanceof AppError && err.status === 409) {
-        // Stock check disabled on delivery: log warning instead of failing delivery outcome
-        logger.warn({ tenantId, variantId, qty }, 'Insufficient stock for variant on delivery — skipping stock decrement');
-        return;
+  try {
+    await t.transaction(async (sp) => {
+      if (variantId) {
+        await decrementVariantStock(tenantId, variantId, qty, sp);
+      } else if (productId) {
+        const updated = await decrementProductStockRow(tenantId, productId, qty, sp);
+        if ((updated as unknown[]).length === 0) {
+          logger.warn({ tenantId, productId, qty }, 'Insufficient stock for product on delivery — skipping stock decrement');
+        }
       }
-      throw err;
-    }
-  } else if (productId) {
-    const updated = await decrementProductStockRow(tenantId, productId, qty, t);
-    if ((updated as unknown[]).length === 0) {
-      // Stock check disabled on delivery: log warning instead of failing delivery outcome
-      logger.warn({ tenantId, productId, qty }, 'Insufficient stock for product on delivery — skipping stock decrement');
-    }
+    });
+  } catch (err) {
+    logger.warn(
+      { tenantId, variantId, productId, qty, err },
+      'Stock decrement skipped on delivery',
+    );
   }
 }
 
@@ -1083,29 +1082,7 @@ async function decrementItemStock(
   qty: number,
   t: DrizzleTx,
 ): Promise<void> {
-  if (!(qty > 0)) return;
-  if (item.variantId) {
-    try {
-      await decrementVariantStock(tenantId, item.variantId, qty, t);
-    } catch (err) {
-      if (err instanceof AppError && err.status === 409) {
-        logger.warn(
-          { tenantId, variantId: item.variantId, qty },
-          'Insufficient stock for variant on delivery — skipping stock decrement',
-        );
-        return;
-      }
-      throw err;
-    }
-  } else if (item.productId) {
-    const updated = await decrementProductStockRow(tenantId, item.productId, qty, t);
-    if ((updated as unknown[]).length === 0) {
-      logger.warn(
-        { tenantId, productId: item.productId, qty },
-        'Insufficient stock for product on delivery — skipping stock decrement',
-      );
-    }
-  }
+  await decrementStock(tenantId, item.variantId, item.productId, qty, t);
 }
 
 /**
