@@ -35,6 +35,7 @@ export const users = pgTable(
     deliverySequence: integer('delivery_sequence'),
     preferredTimeSlot: timeSlotPrefEnum('preferred_time_slot').default('morning'),
     defaultDeliveryNotes: text('default_delivery_notes'),
+    whatsappOptIn: boolean('whatsapp_opt_in').notNull().default(false),
     createdById: uuid('created_by_id'),
     updatedById: uuid('updated_by_id'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),

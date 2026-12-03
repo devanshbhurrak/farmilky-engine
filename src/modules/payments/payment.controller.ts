@@ -1,6 +1,7 @@
 import type { Context } from 'hono';
 import type { AuthUser } from '../../shared/types/index.js';
 import { created, ok, paginated } from '../../shared/utils/response.js';
+import { invalidateAdminDashboardCache } from '../admin/admin.service.js';
 import type {
   DeletePaymentInput,
   LedgerQuery,
@@ -46,6 +47,7 @@ export const recordPaymentController = async (c: Context) => {
   const user = c.get('user') as AuthUser;
   const body = c.get('body') as RecordPaymentInput;
   const txn = await recordPayment(user.tenantId, body, user.id);
+  void invalidateAdminDashboardCache(user.tenantId).catch(() => undefined);
   return created(c, txn);
 };
 
@@ -54,6 +56,7 @@ export const updatePaymentController = async (c: Context) => {
   const params = c.get('params') as PaymentIdParam;
   const body = c.get('body') as UpdatePaymentInput;
   const updated = await updatePayment(params.id, user.tenantId, body, user.id);
+  void invalidateAdminDashboardCache(user.tenantId).catch(() => undefined);
   return ok(c, updated);
 };
 
@@ -61,6 +64,7 @@ export const reconcilePaymentController = async (c: Context) => {
   const user = c.get('user') as AuthUser;
   const params = c.get('params') as PaymentIdParam;
   const result = await reconcilePayment(params.id, user.tenantId, user.id);
+  void invalidateAdminDashboardCache(user.tenantId).catch(() => undefined);
   return ok(c, result);
 };
 
@@ -69,5 +73,6 @@ export const deletePaymentController = async (c: Context) => {
   const params = c.get('params') as PaymentIdParam;
   const body = c.get('body') as DeletePaymentInput;
   const result = await deletePayment(params.id, user.tenantId, body, user.id);
+  void invalidateAdminDashboardCache(user.tenantId).catch(() => undefined);
   return ok(c, result);
 };

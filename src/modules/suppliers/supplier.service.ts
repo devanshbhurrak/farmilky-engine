@@ -1,5 +1,6 @@
 import { db } from '../../shared/db/client.js';
 import { withTransaction } from '../../shared/db/transaction.js';
+import { enqueueWhatsAppNotification } from '../whatsapp/whatsapp.service.js';
 import { AppError } from '../../shared/middleware/errorHandler.js';
 import type { DBOrTx, DrizzleTx } from '../../shared/types/index.js';
 import { istToday, round2, toDateOnlyString } from '../../shared/utils/dateUtils.js';
@@ -71,8 +72,18 @@ export async function createSupplier(
       collectionSessions: toCollectionSessions(created),
     };
   };
-  if (tx) return run(tx);
-  return withTransaction(run);
+  const result = tx ? await run(tx) : await withTransaction(run);
+  void enqueueWhatsAppNotification({
+    tenantId,
+    recipientPhone: result.phone,
+    recipientName: result.name,
+    recipientType: 'supplier',
+    recipientId: result.id,
+    eventType: 'supplier_welcome',
+    templateParams: [result.name, 'Farmilky'],
+    idempotencyKey: `supplier_welcome:${tenantId}:${result.id}`,
+  });
+  return result;
 }
 
 export async function getSupplier(tenantId: string, supplierId: string, dbOrTx: DBOrTx = db) {

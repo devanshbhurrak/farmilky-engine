@@ -1,6 +1,18 @@
 import { sql } from 'drizzle-orm';
 import { db } from '../../shared/db/client.js';
+import { getCache } from '../../shared/cache/index.js';
 import { istToday, toDateOnlyString } from '../../shared/utils/dateUtils.js';
+
+const ADMIN_STATS_TTL_SECONDS = 60;
+
+export async function invalidateAdminDashboardCache(tenantId: string): Promise<void> {
+  const cache = getCache();
+  await Promise.allSettled([
+    cache.del(`v1:admin:stats:${tenantId}`),
+    cache.del(`v1:admin:profit:${tenantId}`),
+    cache.del(`v1:admin:perf:${tenantId}:7`),
+  ]);
+}
 
 /**
  * `db.execute` returns `{ rows }` on node-postgres / neon-serverless and a
@@ -32,6 +44,10 @@ interface StatsRow {
 
 /** GET /stats — single SQL with subselects. */
 export async function getAdminStats(tenantId: string): Promise<StatsRow> {
+  const cacheKey = `v1:admin:stats:${tenantId}`;
+  const cached = await getCache().get<StatsRow>(cacheKey).catch(() => null);
+  if (cached) return cached;
+
   const today = toDateOnlyString(istToday());
   const monthStart = monthStartStr(new Date());
   const rows = rowsOf<StatsRow>(await db.execute(sql`
@@ -88,7 +104,7 @@ export async function getAdminStats(tenantId: string): Promise<StatsRow> {
       pending_amount: 0,
     };
   }
-  return {
+  const result: StatsRow = {
     total_customers: Number(r.total_customers ?? 0),
     total_orders: Number(r.total_orders ?? 0),
     total_revenue: Number(r.total_revenue ?? 0),
@@ -99,6 +115,8 @@ export async function getAdminStats(tenantId: string): Promise<StatsRow> {
     pending_payments: Number(r.pending_payments ?? 0),
     pending_amount: Number(r.pending_amount ?? 0),
   };
+  void getCache().set(cacheKey, result, ADMIN_STATS_TTL_SECONDS).catch(() => undefined);
+  return result;
 }
 
 /** GET /delivery-stats — monthly delivered qty + monthly milk collected. */

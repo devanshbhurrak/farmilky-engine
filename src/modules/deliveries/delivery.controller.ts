@@ -2,6 +2,7 @@ import type { Context } from 'hono';
 import type { AuthUser } from '../../shared/types/index.js';
 import { AppError } from '../../shared/middleware/errorHandler.js';
 import { created, ok, paginated } from '../../shared/utils/response.js';
+import { invalidateAdminDashboardCache } from '../admin/admin.service.js';
 import { buildMeta, parsePagination } from '../../shared/utils/pagination.js';
 import {
   recordDeliveryOutcome,
@@ -56,6 +57,7 @@ export const recordDeliveryOutcomeController = async (c: Context) => {
     },
     user.id,
   );
+  void invalidateAdminDashboardCache(user.tenantId).catch(() => undefined);
   return created(c, result);
 };
 
@@ -88,6 +90,7 @@ export const correctDeliveryController = async (c: Context) => {
     user.id,
     body.expectedVersion,
   );
+  void invalidateAdminDashboardCache(user.tenantId).catch(() => undefined);
   return ok(c, result);
 };
 
@@ -114,6 +117,7 @@ export const cancelDeliveryController = async (c: Context) => {
   const params = c.get('params') as DeliveryIdParam;
   const body = c.get('body') as CancelDeliveryInput;
   const result = await cancelDelivery(user.tenantId, params.id, body, user.id);
+  void invalidateAdminDashboardCache(user.tenantId).catch(() => undefined);
   return ok(c, result);
 };
 

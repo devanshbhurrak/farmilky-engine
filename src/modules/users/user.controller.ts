@@ -2,6 +2,7 @@ import type { Context } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { isCrossSite, isProd } from '../../shared/config/env.js';
 import { created, ok, paginated } from '../../shared/utils/response.js';
+import { enqueueWhatsAppNotification } from '../whatsapp/whatsapp.service.js';
 import type { AuthUser, HonoEnv } from '../../shared/types/index.js';
 import type {
   AdminBalanceSummaryQuery,
@@ -45,6 +46,18 @@ export async function register(c: Context<HonoEnv>) {
   const headerSlug = c.req.header('x-tenant-slug');
   const result = await AuthService.register(body, headerSlug);
   setAuthCookies(c, result.accessToken, result.refreshToken);
+  if (result.user?.phone) {
+    void enqueueWhatsAppNotification({
+      tenantId: result.user.tenantId,
+      recipientPhone: result.user.phone,
+      recipientName: result.user.name,
+      recipientType: 'customer',
+      recipientId: result.user.id,
+      eventType: 'customer_welcome',
+      templateParams: [result.user.name, 'Farmilky'],
+      idempotencyKey: `customer_welcome:${result.user.tenantId}:${result.user.id}`,
+    });
+  }
   return created(c, result);
 }
 
@@ -95,6 +108,18 @@ export async function createAdminUser(c: Context<HonoEnv>) {
   const user = c.get('user') as AuthUser;
   const body = c.get('body') as AdminCreateUserInput;
   const createdUser = await UserService.createAdminUser(user.tenantId, user.id, body);
+  if (createdUser.phone) {
+    void enqueueWhatsAppNotification({
+      tenantId: user.tenantId,
+      recipientPhone: createdUser.phone,
+      recipientName: createdUser.name,
+      recipientType: 'customer',
+      recipientId: createdUser.id,
+      eventType: 'customer_welcome',
+      templateParams: [createdUser.name, 'Farmilky'],
+      idempotencyKey: `customer_welcome:${user.tenantId}:${createdUser.id}`,
+    });
+  }
   return created(c, createdUser);
 }
 

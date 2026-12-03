@@ -67,6 +67,7 @@ export const transactions = pgTable(
     index('txn_date_type_idx').on(t.tenantId, t.effectiveDate, t.txnType),
     index('txn_category_idx').on(t.tenantId, t.txnCategory, t.effectiveDate),
     index('txn_corrects_idx').on(t.correctsTxnId),
+    index('txn_voided_by_idx').on(t.voidedByTxnId),
     check('txn_amount_check', sql`${t.amount} > 0`),
     check('txn_party_id_check', sql`party_type = 'business' OR party_id IS NOT NULL`),
     check('txn_audit_trail_check', sql`status = 'active' OR (modified_by_id IS NOT NULL AND modified_at IS NOT NULL)`),

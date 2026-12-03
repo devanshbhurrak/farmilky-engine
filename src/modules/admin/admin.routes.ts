@@ -6,6 +6,7 @@ import { validateQuery } from '../../shared/middleware/validate.js';
 import type { HonoEnv } from '../../shared/types/index.js';
 import {
   adminStatsController,
+  dashboardOverviewController,
   deliveryPerformanceController,
   deliveryStatsController,
   profitStatsController,
@@ -30,6 +31,7 @@ adminRoutes.get(
   deliveryPerformanceController,
 );
 adminRoutes.get('/profit-stats', profitStatsController);
+adminRoutes.get('/dashboard-overview', dashboardOverviewController);
 
 // Aliases required by the API contract: bulk pause/resume are also reachable
 // via /api/admin/subscriptions/* (primary paths live under /api/subscriptions).

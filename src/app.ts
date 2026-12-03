@@ -1,4 +1,4 @@
-﻿import { Hono } from 'hono';
+import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
@@ -39,6 +39,7 @@ import { sseRoutes } from './modules/sse/sse.routes.js';
 import { cronRoutes } from './modules/cron/cron.routes.js';
 import { uploadRoutes } from './modules/uploads/upload.routes.js';
 import { serveImage } from './modules/uploads/upload.controller.js';
+import { whatsappRoutes } from './modules/whatsapp/whatsapp.routes.js';
 
 // Pure route assembly â€” no I/O, no side effects. Safe to import anywhere
 // (tests, Cloudflare Workers) without connecting to the database.
@@ -118,6 +119,7 @@ export function createApp() {
   app.route('/api/transactions', transactionRoutes);
   app.route('/api/cron', cronRoutes);
   app.route('/api/sse', sseRoutes);
+  app.route('/api/whatsapp', whatsappRoutes);
 
   app.use('/api/contact/*', contactLimiter);
   app.route('/api/contact', contactRoutes);

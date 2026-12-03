@@ -2,6 +2,7 @@ import type { JobQueueAdapter } from './types.js';
 import { dailyDeliveryProcessor } from './processors/dailyDelivery.js';
 import { endOfDayProcessor } from './processors/endOfDay.js';
 import { monthlyInvoiceProcessor } from './processors/monthlyInvoice.js';
+import { whatsappNotificationProcessor } from './processors/whatsappNotification.js';
 
 function tenantPayload(payload: Record<string, unknown>): { tenantId?: string } {
   return {
@@ -18,5 +19,8 @@ export function registerProcessors(adapter: JobQueueAdapter): void {
   );
   adapter.registerProcessor('monthly-invoice', (payload) =>
     monthlyInvoiceProcessor(tenantPayload(payload)),
+  );
+  adapter.registerProcessor('whatsapp-notification', (payload) =>
+    whatsappNotificationProcessor(payload),
   );
 }

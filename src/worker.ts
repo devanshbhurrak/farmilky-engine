@@ -2,6 +2,7 @@ import { createApp } from './app.js';
 import { configureEnv, isWorkersRuntime, validateEnv } from './shared/config/env.js';
 import { configureDb, createScopedWorkersDb, workerScope, getDatabaseUrl } from './shared/db/client.js';
 import { initCache } from './shared/cache/index.js';
+import { UpstashRestAdapter } from './shared/cache/upstashAdapter.js';
 import { configureStorage } from './shared/storage/types.js';
 import { createR2BindingStorage } from './shared/storage/r2Binding.js';
 import type { R2BucketLike } from './shared/storage/r2Binding.js';
@@ -17,6 +18,8 @@ export interface HyperdriveBinding {
 export interface Env {
   HYPERDRIVE?: HyperdriveBinding;
   DATABASE_URL?: string;
+  UPSTASH_REDIS_REST_URL?: string;
+  UPSTASH_REDIS_REST_TOKEN?: string;
   IMAGES?: R2BucketLike;
   SSE_HUB?: DurableObjectNamespaceLike;
   // Vars + secrets are read dynamically through shared/config/env.ts
@@ -52,7 +55,13 @@ function prepare(env: Env): void {
   validateEnv();
   configureDb(env.HYPERDRIVE?.connectionString ?? env.DATABASE_URL);
   if (!initialized) {
-    initCache();
+    const upstashUrl = env.UPSTASH_REDIS_REST_URL;
+    const upstashToken = env.UPSTASH_REDIS_REST_TOKEN;
+    if (upstashUrl && upstashToken) {
+      initCache(new UpstashRestAdapter(upstashUrl, upstashToken));
+    } else {
+      initCache();
+    }
     if (env.IMAGES) configureStorage(createR2BindingStorage(env.IMAGES));
     initialized = true;
   }

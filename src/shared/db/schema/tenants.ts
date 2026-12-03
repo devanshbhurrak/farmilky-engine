@@ -5,11 +5,23 @@ export interface TenantSettings {
   returnWindowMs?: number;
   /** Maximum vacation length in days (default 90). */
   vacationMaxDays?: number;
+  /** Master toggle for WhatsApp notifications for this tenant. */
+  whatsappNotificationsEnabled?: boolean;
+  /** Per-event WhatsApp notification toggles. */
+  whatsappEvents?: Record<string, boolean>;
+  /** Optional per-event Meta template name overrides. */
+  whatsappTemplates?: Record<string, string>;
 }
 
-export const DEFAULT_TENANT_SETTINGS: Required<TenantSettings> = {
+export const DEFAULT_TENANT_SETTINGS: Required<
+  Pick<TenantSettings, 'returnWindowMs' | 'vacationMaxDays' | 'whatsappNotificationsEnabled'>
+> &
+  Pick<TenantSettings, 'whatsappEvents' | 'whatsappTemplates'> = {
   returnWindowMs: 24 * 60 * 60 * 1000,
   vacationMaxDays: 90,
+  whatsappNotificationsEnabled: true,
+  whatsappEvents: {},
+  whatsappTemplates: {},
 };
 
 export const tenants = pgTable('tenants', {

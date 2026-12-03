@@ -1,5 +1,6 @@
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client.js';
+import { enqueueWhatsAppNotification } from '../../modules/whatsapp/whatsapp.service.js';
 import { withTransaction, type DrizzleTx } from '../db/transaction.js';
 import {
   invoices,
@@ -262,7 +263,7 @@ export async function generateInvoice(
     if (Number.isNaN(d.getTime())) throw new AppError('Invalid billingCutoffDate', 400);
   }
 
-  return withTransaction(async (tx) => {
+  const result = await withTransaction(async (tx) => {
     const mm = String(month).padStart(2, '0');
     const startDate = `${year}-${mm}-01`;
     const monthEnd = lastDayOfMonth(year, month);
@@ -401,6 +402,35 @@ export async function generateInvoice(
       action: (existing && force ? 'regenerated' : 'created') as 'created' | 'regenerated',
     };
   });
+
+  if (result.action === 'created' || result.action === 'regenerated') {
+    void db
+      .select({ name: users.name, phone: users.phone })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1)
+      .then(([customer]) => {
+        if (!customer?.phone) return;
+        return enqueueWhatsAppNotification({
+          tenantId,
+          recipientPhone: customer.phone,
+          recipientName: customer.name,
+          recipientType: 'customer',
+          recipientId: userId,
+          eventType: 'monthly_invoice_generated',
+          templateParams: [
+            customer.name,
+            result.invoice.invoiceNumber,
+            `${month}/${year}`,
+            String(result.invoice.netAmountDue ?? 0),
+          ],
+          idempotencyKey: `monthly_invoice_generated:${tenantId}:${result.invoice.id}`,
+        });
+      })
+      .catch(() => undefined);
+  }
+
+  return result;
 }
 
 /** Bulk generate invoices for all active customers. Processes in batches of 50. */
@@ -551,7 +581,42 @@ export async function markOverdueInvoices(tenantId: string): Promise<{ marked: n
         orFallback(currentYear, currentMonth),
       ),
     )
-    .returning({ id: invoices.id });
+    .returning({
+      id: invoices.id,
+      userId: invoices.userId,
+      invoiceNumber: invoices.invoiceNumber,
+      netAmountDue: invoices.netAmountDue,
+      billingMonth: invoices.billingMonth,
+      billingYear: invoices.billingYear,
+    });
+
+  for (const inv of updated) {
+    void db
+      .select({ name: users.name, phone: users.phone })
+      .from(users)
+      .where(eq(users.id, inv.userId))
+      .limit(1)
+      .then(([customer]) => {
+        if (!customer?.phone) return;
+        return enqueueWhatsAppNotification({
+          tenantId,
+          recipientPhone: customer.phone,
+          recipientName: customer.name,
+          recipientType: 'customer',
+          recipientId: inv.userId,
+          eventType: 'payment_reminder',
+          templateParams: [
+            customer.name,
+            inv.invoiceNumber,
+            String(inv.netAmountDue ?? 0),
+            `${inv.billingMonth}/${inv.billingYear}`,
+          ],
+          idempotencyKey: `payment_reminder:${tenantId}:${inv.id}:${todayStr}`,
+        });
+      })
+      .catch(() => undefined);
+  }
+
   return { marked: updated.length };
 }
 

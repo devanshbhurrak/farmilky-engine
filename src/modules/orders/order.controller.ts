@@ -2,6 +2,7 @@ import type { Context } from 'hono';
 import type { AuthUser } from '../../shared/types/index.js';
 import { buildMeta, parsePagination } from '../../shared/utils/pagination.js';
 import { created, ok, paginated } from '../../shared/utils/response.js';
+import { invalidateAdminDashboardCache } from '../admin/admin.service.js';
 import type {
   AdminCreateOrderInput,
   AdminOrderListQuery,
@@ -58,6 +59,7 @@ export const cancelOrderController = async (c: Context) => {
   const params = c.get('params') as OrderIdParam;
   const body = (c.get('body') ?? {}) as CancelInput;
   const order = await cancelOrder(user.tenantId, params.id, user.id, user.role === 'admin', body.reason);
+  void invalidateAdminDashboardCache(user.tenantId).catch(() => undefined);
   return ok(c, order);
 };
 
@@ -65,6 +67,7 @@ export const adminCreateOrderController = async (c: Context) => {
   const user = c.get('user') as AuthUser;
   const body = c.get('body') as AdminCreateOrderInput;
   const result = await createAdminOrder(user.tenantId, user.id, body);
+  void invalidateAdminDashboardCache(user.tenantId).catch(() => undefined);
   return created(c, result);
 };
 
@@ -72,6 +75,7 @@ export const instantDeliveryController = async (c: Context) => {
   const user = c.get('user') as AuthUser;
   const body = c.get('body') as InstantDeliveryInput;
   const result = await createInstantDelivery(user.tenantId, user.id, body);
+  void invalidateAdminDashboardCache(user.tenantId).catch(() => undefined);
   return created(c, result);
 };
 
@@ -107,6 +111,7 @@ export const adminUpdateOrderController = async (c: Context) => {
   const params = c.get('params') as OrderIdParam;
   const body = c.get('body') as UpdateOrderInput;
   const order = await updateOrderAdmin(user.tenantId, params.id, body, user.id);
+  void invalidateAdminDashboardCache(user.tenantId).catch(() => undefined);
   return ok(c, order);
 };
 
@@ -115,6 +120,7 @@ export const updateOrderStatusController = async (c: Context) => {
   const params = c.get('params') as OrderIdParam;
   const body = c.get('body') as OrderStatusInput;
   const order = await updateOrderAdmin(user.tenantId, params.id, { status: body.status }, user.id);
+  void invalidateAdminDashboardCache(user.tenantId).catch(() => undefined);
   return ok(c, order);
 };
 
@@ -123,5 +129,6 @@ export const deliveryOutcomeController = async (c: Context) => {
   const params = c.get('params') as OrderIdParam;
   const body = c.get('body') as DeliveryOutcomeInput;
   const result = await recordDeliveryOutcome(user.tenantId, params.id, body, user.id);
+  void invalidateAdminDashboardCache(user.tenantId).catch(() => undefined);
   return ok(c, result);
 };

@@ -1,5 +1,35 @@
 import { db } from '../../shared/db/client.js';
 import { withTransaction } from '../../shared/db/transaction.js';
+import { users } from '../../shared/db/schema/users.js';
+import { eq } from 'drizzle-orm';
+import { enqueueWhatsAppNotification } from '../whatsapp/whatsapp.service.js';
+
+function notifySubscriptionEvent(
+  tenantId: string,
+  userId: string,
+  subscriptionId: string,
+  eventType: 'subscription_activated' | 'subscription_paused' | 'subscription_resumed',
+) {
+  void db
+    .select({ name: users.name, phone: users.phone })
+    .from(users)
+    .where(eq(users.id, userId))
+    .limit(1)
+    .then(([customer]) => {
+      if (!customer?.phone) return;
+      return enqueueWhatsAppNotification({
+        tenantId,
+        recipientPhone: customer.phone,
+        recipientName: customer.name,
+        recipientType: 'customer',
+        recipientId: userId,
+        eventType,
+        templateParams: [customer.name, subscriptionId.slice(0, 8).toUpperCase()],
+        idempotencyKey: `${eventType}:${tenantId}:${subscriptionId}:${Date.now()}`,
+      });
+    })
+    .catch(() => undefined);
+}
 import { AppError } from '../../shared/middleware/errorHandler.js';
 import { logger } from '../../shared/utils/logger.js';
 import type { DBOrTx, DrizzleTx } from '../../shared/types/index.js';
@@ -437,8 +467,9 @@ export async function createSubscription(
     }, t);
     return sub;
   };
-  if (tx) return run(tx);
-  return withTransaction((t) => run(t));
+  const result = tx ? await run(tx) : await withTransaction((t) => run(t));
+  notifySubscriptionEvent(tenantId, userId, result.id, 'subscription_activated');
+  return result;
 }
 
 export async function adminCreateSubscription(
@@ -1127,8 +1158,11 @@ export async function pauseSubscription(
     const sub = await loadSubscription(tenantId, subscriptionId, t);
     return pauseOne(t, tenantId, sub, reason, actorId);
   };
-  if (tx) return run(tx);
-  return withTransaction((t) => run(t));
+  const result = tx ? await run(tx) : await withTransaction((t) => run(t));
+  if (result) {
+    notifySubscriptionEvent(tenantId, result.userId, subscriptionId, 'subscription_paused');
+  }
+  return result;
 }
 
 export async function resumeSubscription(
@@ -1142,8 +1176,11 @@ export async function resumeSubscription(
     const holidays = await getHolidayDateSet(tenantId, t);
     return resumeOne(t, tenantId, sub, actorId, holidays);
   };
-  if (tx) return run(tx);
-  return withTransaction((t) => run(t));
+  const result = tx ? await run(tx) : await withTransaction((t) => run(t));
+  if (result) {
+    notifySubscriptionEvent(tenantId, result.userId, subscriptionId, 'subscription_resumed');
+  }
+  return result;
 }
 
 export async function cancelSubscription(
@@ -1484,8 +1521,16 @@ export async function adminUpdateSubscriptionStatus(
     );
     return updated;
   };
-  if (tx) return run(tx);
-  return withTransaction((t) => run(t));
+  const result = tx ? await run(tx) : await withTransaction((t) => run(t));
+  if (result && (status === 'active' || status === 'paused')) {
+    notifySubscriptionEvent(
+      tenantId,
+      result.userId,
+      subscriptionId,
+      status === 'active' ? 'subscription_resumed' : 'subscription_paused',
+    );
+  }
+  return result;
 }
 
 // ---------- queries ----------

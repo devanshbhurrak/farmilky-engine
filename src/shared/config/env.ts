@@ -85,6 +85,14 @@ export const env = {
   get r2BucketName(): string | undefined { return read('R2_BUCKET_NAME'); },
   get r2PublicUrl(): string | undefined { return read('R2_PUBLIC_URL'); },
   get r2KeyPrefix(): string { return read('R2_KEY_PREFIX') ?? 'products'; },
+  get whatsappEnabled(): boolean { return read('WHATSAPP_ENABLED') === 'true'; },
+  get whatsappAccessToken(): string | undefined { return read('WHATSAPP_ACCESS_TOKEN'); },
+  get whatsappPhoneNumberId(): string | undefined { return read('WHATSAPP_PHONE_NUMBER_ID'); },
+  get whatsappBusinessAccountId(): string | undefined { return read('WHATSAPP_BUSINESS_ACCOUNT_ID'); },
+  get whatsappAppSecret(): string | undefined { return read('WHATSAPP_APP_SECRET'); },
+  get whatsappWebhookVerifyToken(): string | undefined { return read('WHATSAPP_WEBHOOK_VERIFY_TOKEN'); },
+  get whatsappApiVersion(): string { return read('WHATSAPP_API_VERSION') ?? 'v22.0'; },
+  get whatsappTestRecipient(): string | undefined { return read('WHATSAPP_TEST_RECIPIENT'); },
 };
 
 export const isProd = (): boolean => env.nodeEnv === 'production';

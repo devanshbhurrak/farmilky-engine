@@ -1,5 +1,8 @@
 import { db } from '../../shared/db/client.js';
 import { withTransaction } from '../../shared/db/transaction.js';
+import { users } from '../../shared/db/schema/users.js';
+import { eq } from 'drizzle-orm';
+import { enqueueWhatsAppNotification } from '../whatsapp/whatsapp.service.js';
 import { AppError } from '../../shared/middleware/errorHandler.js';
 import type { DBOrTx, DrizzleTx } from '../../shared/types/index.js';
 import { istToday, toDateOnlyString } from '../../shared/utils/dateUtils.js';
@@ -67,6 +70,33 @@ export async function recordPayment(
   };
   const result = tx ? await run(tx) : await withTransaction(run);
   if (syncUserId) await fireInvoiceSync(tenantId, syncUserId, syncDate);
+
+  // Enqueue WhatsApp payment_received notification after transaction commits
+  void db
+    .select({ name: users.name, phone: users.phone })
+    .from(users)
+    .where(eq(users.id, input.userId))
+    .limit(1)
+    .then(([customer]) => {
+      if (!customer?.phone) return;
+      return enqueueWhatsAppNotification({
+        tenantId,
+        recipientPhone: customer.phone,
+        recipientName: customer.name,
+        recipientType: 'customer',
+        recipientId: input.userId,
+        eventType: 'payment_received',
+        templateParams: [
+          customer.name,
+          String(input.amount),
+          input.paymentMethod ?? 'cash',
+          syncDate ?? '',
+        ],
+        idempotencyKey: `payment_received:${tenantId}:${result.id}`,
+      });
+    })
+    .catch(() => undefined);
+
   return result;
 }
 

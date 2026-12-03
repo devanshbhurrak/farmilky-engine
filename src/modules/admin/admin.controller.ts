@@ -33,3 +33,13 @@ export const profitStatsController = async (c: Context) => {
   const stats = await getProfitStats(user.tenantId);
   return ok(c, stats);
 };
+
+export const dashboardOverviewController = async (c: Context) => {
+  const user = c.get('user') as AuthUser;
+  const [stats, deliveryPerformance, profitStats] = await Promise.all([
+    getAdminStats(user.tenantId),
+    getDeliveryPerformance(user.tenantId, 7),
+    getProfitStats(user.tenantId),
+  ]);
+  return ok(c, { stats, deliveryPerformance, profitStats });
+};

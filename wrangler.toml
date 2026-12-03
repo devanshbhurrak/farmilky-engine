@@ -1,4 +1,4 @@
-name = "farmilky-engine"
+name = "engine"
 main = "src/worker.ts"
 compatibility_date = "2026-10-28"
 compatibility_flags = ["nodejs_compat", "no_handle_cross_request_promise_resolution"]
@@ -40,8 +40,8 @@ new_sqlite_classes = ["SseHub"]
 
 # ...
 [vars]
-ALLOWED_ORIGINS = "https://farmilky-console.farmilky.workers.dev"
-BACKEND_URL = "https://farmilky-engine.farmilky.workers.dev"
+ALLOWED_ORIGINS = "https://console.farmilky.workers.dev"
+BACKEND_URL = "https://engine.farmilky.workers.dev"
 BRAND_PHONE = "9244237975"
 NODE_ENV = "production"
 R2_ACCOUNT_ID = "de769baf27e77f58f883fb20c2df7a3f"
