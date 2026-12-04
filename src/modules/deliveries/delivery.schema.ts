@@ -26,7 +26,7 @@ export const deliveryItemInputSchema = z.object({
   productName: z.string().min(1).max(255),
   variantLabel: z.string().max(120).optional(),
   unit: z.string().max(60).optional(),
-  quantity: z.coerce.number().int().positive('Quantity must be a positive whole number'),
+  quantity: z.coerce.number().positive('Quantity must be positive'),
   unitPrice: z.coerce.number().nonnegative('Unit price cannot be negative'),
   // Actual delivered quantity for this item (defaults to scheduled quantity
   // when the item is fully delivered).
