@@ -240,15 +240,17 @@ export async function getDeliveryPerformance(tenantId: string, days = 7) {
   };
 }
 
-/** GET /profit-stats — today + month revenue/expenses/profit from the ledger. */
+/** GET /profit-stats — today + month revenue/expenses/profit from the ledger + milk procurement. */
 export async function getProfitStats(tenantId: string) {
   const today = toDateOnlyString(istToday());
   const monthStart = monthStartStr(new Date());
   const rows = rowsOf<{
     today_revenue: number;
     month_revenue: number;
-    today_expenses: number;
-    month_expenses: number;
+    today_operating_expenses: number;
+    month_operating_expenses: number;
+    today_collection_cost: number;
+    month_collection_cost: number;
   }>(await db.execute(sql`
     SELECT
       (SELECT COALESCE(SUM(t.amount), 0)::float8 FROM transactions t
@@ -270,21 +272,52 @@ export async function getProfitStats(tenantId: string) {
           AND t.txn_type = 'expense' AND t.entry_type = 'debit' AND t.status = 'active'
           AND t.effective_date = ${today}
           AND NOT EXISTS (SELECT 1 FROM transactions r WHERE r.voided_by_txn_id = t.id)
-      ) AS today_expenses,
+      ) AS today_operating_expenses,
       (SELECT COALESCE(SUM(t.amount), 0)::float8 FROM transactions t
         WHERE t.tenant_id = ${tenantId} AND t.party_type = 'business'
           AND t.txn_type = 'expense' AND t.entry_type = 'debit' AND t.status = 'active'
           AND t.effective_date >= ${monthStart}
           AND NOT EXISTS (SELECT 1 FROM transactions r WHERE r.voided_by_txn_id = t.id)
-      ) AS month_expenses
+      ) AS month_operating_expenses,
+      (SELECT COALESCE(SUM(mc.actual_qty * mc.rate_per_liter), 0)::float8 FROM milk_collections mc
+        WHERE mc.tenant_id = ${tenantId} AND mc.status = 'confirmed'
+          AND mc.collection_date = ${today}
+      ) AS today_collection_cost,
+      (SELECT COALESCE(SUM(mc.actual_qty * mc.rate_per_liter), 0)::float8 FROM milk_collections mc
+        WHERE mc.tenant_id = ${tenantId} AND mc.status = 'confirmed'
+          AND mc.collection_date >= ${monthStart}
+      ) AS month_collection_cost
   `));
-  const r = rows[0] ?? { today_revenue: 0, month_revenue: 0, today_expenses: 0, month_expenses: 0 };
-  const todayRevenue = Number(r.today_revenue ?? 0);
-  const monthRevenue = Number(r.month_revenue ?? 0);
-  const todayExpenses = Number(r.today_expenses ?? 0);
-  const monthExpenses = Number(r.month_expenses ?? 0);
+  const r = rows[0] ?? {
+    today_revenue: 0,
+    month_revenue: 0,
+    today_operating_expenses: 0,
+    month_operating_expenses: 0,
+    today_collection_cost: 0,
+    month_collection_cost: 0,
+  };
+  const todayRevenue = Math.round(Number(r.today_revenue ?? 0) * 100) / 100;
+  const monthRevenue = Math.round(Number(r.month_revenue ?? 0) * 100) / 100;
+  const todayOperatingExpenses = Math.round(Number(r.today_operating_expenses ?? 0) * 100) / 100;
+  const monthOperatingExpenses = Math.round(Number(r.month_operating_expenses ?? 0) * 100) / 100;
+  const todayCollectionCost = Math.round(Number(r.today_collection_cost ?? 0) * 100) / 100;
+  const monthCollectionCost = Math.round(Number(r.month_collection_cost ?? 0) * 100) / 100;
+  const todayExpenses = Math.round((todayOperatingExpenses + todayCollectionCost) * 100) / 100;
+  const monthExpenses = Math.round((monthOperatingExpenses + monthCollectionCost) * 100) / 100;
   return {
-    today: { revenue: todayRevenue, expenses: todayExpenses, profit: todayRevenue - todayExpenses },
-    month: { revenue: monthRevenue, expenses: monthExpenses, profit: monthRevenue - monthExpenses },
+    today: {
+      revenue: todayRevenue,
+      expenses: todayExpenses,
+      operatingExpenses: todayOperatingExpenses,
+      collectionCost: todayCollectionCost,
+      profit: Math.round((todayRevenue - todayExpenses) * 100) / 100,
+    },
+    month: {
+      revenue: monthRevenue,
+      expenses: monthExpenses,
+      operatingExpenses: monthOperatingExpenses,
+      collectionCost: monthCollectionCost,
+      profit: Math.round((monthRevenue - monthExpenses) * 100) / 100,
+    },
   };
 }

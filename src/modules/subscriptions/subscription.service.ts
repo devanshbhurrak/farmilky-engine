@@ -1901,6 +1901,11 @@ function addressToString(addr: UserAddress | undefined): string | null {
   return filtered.length ? filtered.join(', ') : null;
 }
 
+function isLiterUnit(unit: string | null | undefined): boolean {
+  const u = (unit ?? '').trim().toLowerCase();
+  return u === 'l' || u === 'liter' || u === 'liters' || u === 'litre' || u === 'litres';
+}
+
 function volumeInLiters(
   scheduledQty: number,
   variantQuantity: string | number | null | undefined,
@@ -1908,13 +1913,38 @@ function volumeInLiters(
   productUnit: string | null | undefined,
 ): number | null {
   if (variantQuantity != null && num(variantQuantity) > 0) {
-    const u = (variantUnit ?? '').toLowerCase();
+    const u = (variantUnit ?? '').trim().toLowerCase();
     if (u === 'ml') return round2((num(variantQuantity) / 1000) * scheduledQty);
-    if (u === 'L') return round2(num(variantQuantity) * scheduledQty);
+    if (isLiterUnit(u)) return round2(num(variantQuantity) * scheduledQty);
     return null;
   }
-  if ((productUnit ?? '').toLowerCase() === 'L') return round2(scheduledQty);
+  if (isLiterUnit(productUnit)) return round2(scheduledQty);
   return null;
+}
+
+function entryLiters(entry: BoardEntry, useActual: boolean): number {
+  if (entry.items && entry.items.length > 0) {
+    return entry.items.reduce((sum, item) => {
+      const qty = useActual
+        ? (item.itemStatus === 'delivered' ? item.deliveredQuantity : 0)
+        : item.quantity;
+      const u = (item.unit ?? '').trim().toLowerCase();
+      if (isLiterUnit(u)) return sum + qty;
+      if (u === 'ml') return sum + qty / 1000;
+      return sum;
+    }, 0);
+  }
+  const qty = useActual ? (entry.actualQuantity ?? entry.quantity) : entry.scheduledQuantity;
+  if (entry.volumeInLiters != null && entry.volumeInLiters > 0) {
+    if (useActual && entry.actualQuantity != null && entry.scheduledQuantity > 0) {
+      return entry.volumeInLiters * (entry.actualQuantity / entry.scheduledQuantity);
+    }
+    return entry.volumeInLiters;
+  }
+  const u = (entry.unit ?? '').trim().toLowerCase();
+  if (isLiterUnit(u)) return qty;
+  if (u === 'ml') return qty / 1000;
+  return 0;
 }
 
 /** Builds unified, enriched delivery-board entries from the due subscriptions and pending orders. */
@@ -2277,11 +2307,21 @@ export async function getDeliveryBoard(
     entries = minimalBoardEntries(subs, orders);
   }
 
+  const deliveredEntries = entries.filter((e) => e.deliveryStatus === 'delivered');
+  const deliveredLiters = round2(
+    deliveredEntries.reduce((sum, e) => sum + entryLiters(e, true), 0),
+  );
+  const scheduledLiters = round2(
+    entries.reduce((sum, e) => sum + entryLiters(e, false), 0),
+  );
+
   const summary = {
     total: entries.length,
     remainingDeliveries: entries.filter((e) => e.canRecordOutcome).length,
-    delivered: entries.filter((e) => e.deliveryStatus === 'delivered').length,
+    delivered: deliveredEntries.length,
     pending: entries.filter((e) => e.deliveryStatus === 'pending').length,
+    deliveredLiters,
+    scheduledLiters,
   };
 
   return {
