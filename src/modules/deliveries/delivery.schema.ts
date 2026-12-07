@@ -196,3 +196,54 @@ export const sessionStateQuerySchema = z.object({
   date: dateString.optional(),
 });
 export type SessionStateQuery = z.infer<typeof sessionStateQuerySchema>;
+
+export const instantDeliveryCustomerSchema = z.object({
+  name: z.string().trim().min(1, 'Customer name is required').max(120),
+  phone: z
+    .string()
+    .trim()
+    .regex(/^[6-9]\d{9}$/, 'Enter a valid 10-digit mobile number')
+    .optional()
+    .or(z.literal(''))
+    .transform((v) => (v === '' ? undefined : v)),
+  address: z.string().trim().max(300).optional(),
+  assignedAreaId: uuid.optional().or(z.literal('')).transform((v) => (v === '' ? undefined : v)),
+});
+
+export const recordInstantDeliverySchema = z
+  .object({
+    customerId: uuid.optional(),
+    newCustomer: instantDeliveryCustomerSchema.optional(),
+    deliveryDate: dateString,
+    deliverySlot: deliverySlotSchema.optional(),
+    items: z.array(deliveryItemInputSchema).min(1, 'At least one product item is required'),
+    paymentMode: deliveryPaymentModeSchema.optional(),
+    notes: z.string().max(1000).optional(),
+    idempotencyKey: z.string().min(1).max(128).optional(),
+    paymentReceived: z
+      .object({
+        amount: z.coerce.number().positive('Payment amount must be positive'),
+        paymentMethod: z.string().min(1).default('cash'),
+        paymentRef: z.string().max(255).optional().nullable(),
+      })
+      .optional()
+      .nullable(),
+  })
+  .superRefine((v, ctx) => {
+    if (!v.customerId && !v.newCustomer) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['customerId'],
+        message: 'Either an existing customer or new customer details must be provided',
+      });
+    }
+    if (v.customerId && v.newCustomer) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['customerId'],
+        message: 'Provide either customerId or newCustomer, not both',
+      });
+    }
+  });
+
+export type RecordInstantDeliveryInput = z.infer<typeof recordInstantDeliverySchema>;

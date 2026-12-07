@@ -2,7 +2,11 @@ import { db } from '../../shared/db/client.js';
 import { withTransaction } from '../../shared/db/transaction.js';
 import { AppError } from '../../shared/middleware/errorHandler.js';
 import type { DBOrTx, DrizzleTx } from '../../shared/types/index.js';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
+import crypto from 'node:crypto';
+import bcrypt from 'bcryptjs';
+import { env } from '../../shared/config/env.js';
+import { userAddresses } from '../../shared/db/schema/users.js';
 import { logger } from '../../shared/utils/logger.js';
 import { round2, toDateOnlyString, addDays, istToday, istNow } from '../../shared/utils/dateUtils.js';
 import {
@@ -1241,4 +1245,131 @@ export function isEveningOpen(date: string): boolean {
   // istNow() is computed as new Date(Date.now() + 5.5 hours), so its UTC methods represent IST components!
   const now = istNow();
   return now.getUTCHours() >= 17;
+}
+
+/**
+ * Record an instant / walk-in delivery for either an existing customer or a
+ * newly created minimal customer profile (no password or full profile required).
+ */
+export async function recordInstantDelivery(
+  tenantId: string,
+  input: {
+    customerId?: string;
+    newCustomer?: {
+      name: string;
+      phone?: string;
+      address?: string;
+      assignedAreaId?: string;
+    };
+    deliveryDate: string;
+    deliverySlot?: (typeof deliveries.deliverySlot.enumValues)[number] | null;
+    items: Array<{
+      productId: string;
+      variantId?: string | null;
+      productName: string;
+      variantLabel?: string | null;
+      unit?: string | null;
+      quantity: number;
+      unitPrice: number;
+      deliveredQuantity?: number;
+      status?: DeliveryStatus;
+    }>;
+    paymentMode?: (typeof deliveries.paymentMode.enumValues)[number] | null;
+    notes?: string | null;
+    idempotencyKey?: string | null;
+    paymentReceived?: {
+      amount: number;
+      paymentMethod?: string;
+      paymentRef?: string | null;
+    } | null;
+  },
+  actorId: string,
+): Promise<DeliveryOutcomeResult & { customerId: string }> {
+  return withTransaction(async (tx) => {
+    if (input.idempotencyKey) {
+      const existingDelivery = await findDeliveryByIdempotencyKey(tenantId, input.idempotencyKey, tx);
+      if (existingDelivery) {
+        return {
+          delivery: existingDelivery,
+          items: [],
+          idempotentReplay: true,
+          customerId: existingDelivery.customerId,
+        };
+      }
+    }
+
+    let customerId = input.customerId;
+
+    if (!customerId && input.newCustomer) {
+      const nc = input.newCustomer;
+      const phone = nc.phone?.trim();
+
+      if (phone) {
+        const existing = await tx
+          .select({ id: users.id })
+          .from(users)
+          .where(and(eq(users.tenantId, tenantId), eq(users.phone, phone), isNull(users.deletedAt)))
+          .limit(1);
+        if (existing[0]) {
+          throw new AppError('A customer with this phone number already exists', 409);
+        }
+      }
+
+      const generatedPhone = phone || `walkin-${crypto.randomUUID().slice(0, 12)}`;
+      const passwordHash = await bcrypt.hash(crypto.randomUUID(), env.bcryptRounds);
+
+      const [created] = await tx
+        .insert(users)
+        .values({
+          tenantId,
+          name: nc.name.trim(),
+          phone: generatedPhone,
+          passwordHash,
+          role: 'customer',
+          isActive: true,
+          assignedAreaId: nc.assignedAreaId ?? null,
+          createdById: actorId,
+        })
+        .returning({ id: users.id });
+
+      customerId = created.id;
+
+      if (nc.address?.trim()) {
+        await tx.insert(userAddresses).values({
+          tenantId,
+          userId: customerId,
+          street: nc.address.trim(),
+          isDefault: true,
+        });
+      }
+    }
+
+    if (!customerId) {
+      throw new AppError('Customer is required', 400);
+    }
+
+    const result = await recordDeliveryOutcome(
+      tenantId,
+      {
+        customerId,
+        type: 'instant',
+        deliveryDate: input.deliveryDate,
+        deliverySlot: input.deliverySlot ?? null,
+        status: 'delivered',
+        items: input.items.map((item) => ({
+          ...item,
+          deliveredQuantity: item.deliveredQuantity ?? item.quantity,
+          status: item.status ?? 'delivered',
+        })),
+        paymentMode: input.paymentMode ?? 'pay_at_delivery',
+        notes: input.notes ?? null,
+        idempotencyKey: input.idempotencyKey ?? null,
+        paymentReceived: input.paymentReceived ?? null,
+      },
+      actorId,
+      tx,
+    );
+
+    return { ...result, customerId };
+  });
 }

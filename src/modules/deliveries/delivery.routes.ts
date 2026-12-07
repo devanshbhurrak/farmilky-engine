@@ -15,6 +15,7 @@ import {
   listDeliveriesController,
   markMissedDeliveriesController,
   recordDeliveryOutcomeController,
+  recordInstantDeliveryController,
   recordPaymentController,
   rescheduleDeliveryController,
   unconfirmedDeliveriesController,
@@ -28,6 +29,7 @@ import {
   deliveryQuerySchema,
   markMissedSchema,
   recordDeliveryOutcomeSchema,
+  recordInstantDeliverySchema,
   recordPaymentBodySchema,
   rescheduleDeliverySchema,
   sessionStateQuerySchema,
@@ -46,6 +48,17 @@ deliveryRoutes.post(
   idempotency,
   validateBody(recordDeliveryOutcomeSchema),
   recordDeliveryOutcomeController,
+);
+
+// Instant / walk-in delivery for an existing or newly created minimal customer.
+deliveryRoutes.post(
+  '/admin/instant',
+  auth,
+  tenant,
+  deliveryOrAdmin,
+  idempotency,
+  validateBody(recordInstantDeliverySchema),
+  recordInstantDeliveryController,
 );
 
 // Previous-days scheduled deliveries with no recorded outcome, and bulk

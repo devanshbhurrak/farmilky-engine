@@ -6,6 +6,7 @@ import { invalidateAdminDashboardCache } from '../admin/admin.service.js';
 import { buildMeta, parsePagination } from '../../shared/utils/pagination.js';
 import {
   recordDeliveryOutcome,
+  recordInstantDelivery,
   correctDelivery,
   rescheduleDelivery,
   cancelDelivery,
@@ -19,6 +20,7 @@ import {
 import { listDeliveries, findDeliveryWithItems } from './delivery.repository.js';
 import type {
   RecordDeliveryOutcomeInput,
+  RecordInstantDeliveryInput,
   RescheduleDeliveryInput,
   CancelDeliveryInput,
   DeliveryQuery,
@@ -29,7 +31,16 @@ import { toDateOnlyString } from '../../shared/utils/dateUtils.js';
 import { istToday } from '../../shared/utils/dateUtils.js';
 import type { CustomerDeliverySummaryInput } from './delivery.schema.js';
 
-const isAdmin = (user: AuthUser) => user.role === 'admin';
+export const isAdmin = (user: AuthUser) => user.role === 'admin';
+
+export const recordInstantDeliveryController = async (c: Context) => {
+  const user = c.get('user') as AuthUser;
+  const tenantId = c.get('tenantId') as string;
+  const body = c.get('validatedBody') as RecordInstantDeliveryInput;
+  const result = await recordInstantDelivery(tenantId, body, user.id);
+  await invalidateAdminDashboardCache(tenantId);
+  return created(c, result);
+};
 
 export const recordDeliveryOutcomeController = async (c: Context) => {
   const user = c.get('user') as AuthUser;
