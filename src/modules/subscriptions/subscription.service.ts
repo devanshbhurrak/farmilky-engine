@@ -1,7 +1,7 @@
 import { db } from '../../shared/db/client.js';
 import { withTransaction } from '../../shared/db/transaction.js';
 import { users } from '../../shared/db/schema/users.js';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { enqueueWhatsAppNotification } from '../whatsapp/whatsapp.service.js';
 
 function notifySubscriptionEvent(
@@ -2306,7 +2306,7 @@ async function getExtraDeliveryLiters(
     const instantRows = toRows(instantRes);
     for (const r of instantRows) {
       const sLiters = volumeInLiters(
-        num(r.scheduled_qty),
+        num(r.scheduled_qty as string | number | null | undefined),
         r.variant_qty as number | null,
         r.variant_unit as string | null,
         r.product_unit as string | null,
@@ -2314,7 +2314,7 @@ async function getExtraDeliveryLiters(
       scheduledLiters += sLiters;
       if (r.status === 'delivered') {
         const aLiters = volumeInLiters(
-          num(r.actual_qty),
+          num(r.actual_qty as string | number | null | undefined),
           r.variant_qty as number | null,
           r.variant_unit as string | null,
           r.product_unit as string | null,
@@ -2326,13 +2326,13 @@ async function getExtraDeliveryLiters(
     const orderRows = toRows(deliveredOrderRes);
     for (const r of orderRows) {
       const sLiters = volumeInLiters(
-        num(r.scheduled_qty),
+        num(r.scheduled_qty as string | number | null | undefined),
         r.variant_qty as number | null,
         r.variant_unit as string | null,
         r.product_unit as string | null,
       ) ?? 0;
       const aLiters = volumeInLiters(
-        num(r.actual_qty),
+        num(r.actual_qty as string | number | null | undefined),
         r.variant_qty as number | null,
         r.variant_unit as string | null,
         r.product_unit as string | null,

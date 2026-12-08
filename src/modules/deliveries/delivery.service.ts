@@ -1292,6 +1292,8 @@ export async function recordInstantDelivery(
         return {
           delivery: existingDelivery,
           items: [],
+          transactionId: null,
+          ledgerChanged: false,
           idempotentReplay: true,
           customerId: existingDelivery.customerId,
         };
