@@ -242,8 +242,9 @@ export async function getDeliveryPerformance(tenantId: string, days = 7) {
 
 /** GET /profit-stats — today + month revenue/expenses/profit from the ledger + milk procurement. */
 export async function getProfitStats(tenantId: string) {
-  const today = toDateOnlyString(istToday());
-  const monthStart = monthStartStr(new Date());
+  const istNow = istToday();
+  const today = toDateOnlyString(istNow);
+  const monthStart = monthStartStr(istNow);
   const rows = rowsOf<{
     today_revenue: number;
     month_revenue: number;

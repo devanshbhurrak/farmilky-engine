@@ -2251,6 +2251,103 @@ function minimalBoardEntries(subs: SubWithSlots[], orders: Order[]): BoardEntry[
   return items;
 }
 
+async function getExtraDeliveryLiters(
+  tenantId: string,
+  date: string,
+  slot: DeliverySlot | undefined,
+  dbOrTx: DBOrTx = db,
+): Promise<{ deliveredLiters: number; scheduledLiters: number }> {
+  try {
+    const slotFilterD = slot ? sql`AND d.delivery_slot = ${slot}` : sql``;
+    const slotFilterO = slot ? sql`AND o.delivery_slot = ${slot}` : sql``;
+
+    const [instantRes, deliveredOrderRes] = await Promise.all([
+      (dbOrTx as typeof db).execute(sql`
+        SELECT
+          d.status,
+          COALESCE(d.actual_quantity, d.scheduled_quantity, 0)::float8 AS actual_qty,
+          COALESCE(d.scheduled_quantity, 0)::float8 AS scheduled_qty,
+          pv.quantity::float8 AS variant_qty,
+          pv.unit AS variant_unit,
+          p.unit AS product_unit
+        FROM deliveries d
+        LEFT JOIN products p ON p.id = d.product_id
+        LEFT JOIN product_variants pv ON pv.id = d.variant_id
+        WHERE d.tenant_id = ${tenantId}
+          AND d.delivery_date = ${date}
+          AND d.delivery_type = 'instant'
+          AND d.status != 'cancelled'
+          ${slotFilterD}
+      `),
+      (dbOrTx as typeof db).execute(sql`
+        SELECT
+          COALESCE(oi.delivered_quantity, oi.quantity, 0)::float8 AS actual_qty,
+          COALESCE(oi.quantity, 0)::float8 AS scheduled_qty,
+          pv.quantity::float8 AS variant_qty,
+          pv.unit AS variant_unit,
+          p.unit AS product_unit
+        FROM orders o
+        JOIN order_items oi ON oi.order_id = o.id
+        LEFT JOIN products p ON p.id = oi.product_id
+        LEFT JOIN product_variants pv ON pv.id = oi.variant_id
+        WHERE o.tenant_id = ${tenantId}
+          AND o.delivery_date = ${date}
+          AND o.order_status = 'delivered'
+          ${slotFilterO}
+      `),
+    ]);
+
+    let deliveredLiters = 0;
+    let scheduledLiters = 0;
+
+    const toRows = (res: unknown): Array<Record<string, unknown>> =>
+      Array.isArray(res) ? res : ((res as { rows?: Array<Record<string, unknown>> })?.rows ?? []);
+
+    const instantRows = toRows(instantRes);
+    for (const r of instantRows) {
+      const sLiters = volumeInLiters(
+        num(r.scheduled_qty),
+        r.variant_qty as number | null,
+        r.variant_unit as string | null,
+        r.product_unit as string | null,
+      ) ?? 0;
+      scheduledLiters += sLiters;
+      if (r.status === 'delivered') {
+        const aLiters = volumeInLiters(
+          num(r.actual_qty),
+          r.variant_qty as number | null,
+          r.variant_unit as string | null,
+          r.product_unit as string | null,
+        ) ?? 0;
+        deliveredLiters += aLiters;
+      }
+    }
+
+    const orderRows = toRows(deliveredOrderRes);
+    for (const r of orderRows) {
+      const sLiters = volumeInLiters(
+        num(r.scheduled_qty),
+        r.variant_qty as number | null,
+        r.variant_unit as string | null,
+        r.product_unit as string | null,
+      ) ?? 0;
+      const aLiters = volumeInLiters(
+        num(r.actual_qty),
+        r.variant_qty as number | null,
+        r.variant_unit as string | null,
+        r.product_unit as string | null,
+      ) ?? 0;
+      scheduledLiters += sLiters;
+      deliveredLiters += aLiters;
+    }
+
+    return { deliveredLiters, scheduledLiters };
+  } catch (err) {
+    logger.warn({ err, tenantId, date }, 'getExtraDeliveryLiters failed');
+    return { deliveredLiters: 0, scheduledLiters: 0 };
+  }
+}
+
 export async function getDeliveryBoard(
   tenantId: string,
   opts: { date?: string; slot?: 'morning' | 'evening' },
@@ -2307,12 +2404,13 @@ export async function getDeliveryBoard(
     entries = minimalBoardEntries(subs, orders);
   }
 
+  const extraLiters = await getExtraDeliveryLiters(tenantId, date, opts.slot, dbOrTx);
   const deliveredEntries = entries.filter((e) => e.deliveryStatus === 'delivered');
   const deliveredLiters = round2(
-    deliveredEntries.reduce((sum, e) => sum + entryLiters(e, true), 0),
+    deliveredEntries.reduce((sum, e) => sum + entryLiters(e, true), 0) + extraLiters.deliveredLiters,
   );
   const scheduledLiters = round2(
-    entries.reduce((sum, e) => sum + entryLiters(e, false), 0),
+    entries.reduce((sum, e) => sum + entryLiters(e, false), 0) + extraLiters.scheduledLiters,
   );
 
   const summary = {
