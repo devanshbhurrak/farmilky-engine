@@ -18,3 +18,4 @@ export * from './permissions.js';
 export * from './contact.js';
 export * from './job_queue.js';
 export * from './whatsapp.js';
+export * from './wholesale.js';

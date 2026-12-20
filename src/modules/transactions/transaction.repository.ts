@@ -9,7 +9,7 @@ import type { DBOrTx, DrizzleTx } from '../../shared/types/index.js';
 export interface InsertTxnRow {
   tenantId: string;
   txnNumber: string;
-  partyType: 'customer' | 'supplier' | 'business';
+  partyType: 'customer' | 'supplier' | 'business' | 'buyer';
   partyId: string | null;
   txnType:
     | 'delivery'
@@ -22,7 +22,8 @@ export interface InsertTxnRow {
     | 'milk_collection'
     | 'supplier_payment'
     | 'supplier_adjustment'
-    | 'expense';
+    | 'expense'
+    | 'wholesale_sale';
   txnCategory?: string | null;
   entryType: 'debit' | 'credit';
   amount: string;
@@ -35,6 +36,7 @@ export interface InsertTxnRow {
     | 'return'
     | 'invoice'
     | 'manual'
+    | 'wholesale_sale'
     | null;
   referenceId?: string | null;
   paymentMethod?: 'cash' | 'upi' | 'bank_transfer' | 'card' | 'online' | 'COD' | null;

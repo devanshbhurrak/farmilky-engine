@@ -27,7 +27,7 @@ export function flipEntry(e: string): 'debit' | 'credit' {
 
 export interface CreateTxnParams {
   tenantId: string;
-  partyType: 'customer' | 'supplier' | 'business';
+  partyType: 'customer' | 'supplier' | 'business' | 'buyer';
   partyId: string | null;
   txnType: InsertTxnRow['txnType'];
   txnCategory?: string | null;

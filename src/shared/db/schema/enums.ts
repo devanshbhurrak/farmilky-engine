@@ -55,6 +55,7 @@ export const transactionTypeEnum = pgEnum('transaction_type', [
   'supplier_payment',
   'supplier_adjustment',
   'expense',
+  'wholesale_sale',
 ]);
 
 export const transactionStatusEnum = pgEnum('transaction_status', ['active', 'voided', 'deleted']);
@@ -70,7 +71,7 @@ export const transactionPaymentMethodEnum = pgEnum('transaction_payment_method',
 
 export const entryTypeEnum = pgEnum('entry_type', ['debit', 'credit']);
 
-export const partyTypeEnum = pgEnum('party_type', ['customer', 'supplier', 'business']);
+export const partyTypeEnum = pgEnum('party_type', ['customer', 'supplier', 'business', 'buyer']);
 
 export const txnReferenceTypeEnum = pgEnum('txn_reference_type', [
   'subscription_delivery',
@@ -80,6 +81,7 @@ export const txnReferenceTypeEnum = pgEnum('txn_reference_type', [
   'return',
   'invoice',
   'manual',
+  'wholesale_sale',
 ]);
 
 export const invoiceStatusEnum = pgEnum('invoice_status', [
@@ -190,3 +192,50 @@ export const lineItemCategoryEnum = pgEnum('line_item_category', [
 export const generatedByTypeEnum = pgEnum('generated_by_type', ['system', 'admin']);
 
 export const sentViaChannelEnum = pgEnum('sent_via_channel', ['whatsapp', 'email', 'manual']);
+
+export const milkTypeEnum = pgEnum('milk_type', ['cow', 'buffalo', 'mixed']);
+
+export const milkBatchSourceEnum = pgEnum('milk_batch_source', [
+  'opening_stock',
+  'manual_addition',
+  'collection',
+  'mixed',
+  'carry_forward',
+]);
+
+export const milkBatchStatusEnum = pgEnum('milk_batch_status', ['active', 'exhausted', 'closed']);
+
+export const milkMovementTypeEnum = pgEnum('milk_movement_type', [
+  'opening_stock',
+  'stock_addition',
+  'collection_in',
+  'mix_out',
+  'mix_in',
+  'carry_forward_out',
+  'carry_forward_in',
+  'wastage',
+  'adjustment',
+  'wholesale_out',
+]);
+
+export const wholesalePricingMethodEnum = pgEnum('wholesale_pricing_method', [
+  'per_liter',
+  'per_kg',
+  'per_kg_fat',
+  'fat_snf',
+]);
+
+export const wholesaleSaleStatusEnum = pgEnum('wholesale_sale_status', [
+  'draft',
+  'dispatched',
+  'tested',
+  'finalized',
+  'cancelled',
+]);
+
+export const wholesaleTestStatusEnum = pgEnum('wholesale_test_status', [
+  'pending',
+  'reported',
+  'accepted',
+  'rejected',
+]);
