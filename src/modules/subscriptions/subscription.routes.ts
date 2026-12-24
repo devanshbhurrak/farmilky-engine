@@ -1,4 +1,6 @@
+import { operationalReplay, DELIVERY_CAPABILITIES } from '../deliveries/delivery.authorization.js';
 import { Hono } from 'hono';
+import { createMiddleware } from 'hono/factory';
 import { adminOnly } from '../../shared/middleware/adminOnly.js';
 import { auth } from '../../shared/middleware/auth.js';
 import { deliveryOrAdmin } from '../../shared/middleware/deliveryOrAdmin.js';
@@ -56,6 +58,24 @@ import {
   vacationSubscriptionSchema,
 } from './subscription.schema.js';
 
+import { assertSubscriptionRequester } from './subscription.service.js';
+
+const customerOrAdmin = createMiddleware<HonoEnv>(async (c, next) => {
+  const user = c.get('user');
+  if (user.role !== 'customer' && user.role !== 'admin') {
+    return c.json({ success: false, message: 'Forbidden' }, 403);
+  }
+  await next();
+});
+
+// Run before idempotency replay and administrative reads that bypass the
+// customer-facing domain services. Mutations also check inside their transaction.
+const activeSubscriptionRequester = createMiddleware<HonoEnv>(async (c, next) => {
+  const user = c.get('user');
+  await assertSubscriptionRequester(user.tenantId, user);
+  await next();
+});
+
 export const subscriptionRoutes = new Hono<HonoEnv>();
 
 // Static /admin/* routes must be defined BEFORE /:id routes so that
@@ -65,6 +85,7 @@ subscriptionRoutes.post(
   auth,
   tenant,
   adminOnly,
+  activeSubscriptionRequester,
   idempotency,
   validateBody(adminCreateSubscriptionSchema),
   adminCreateSubscriptionController,
@@ -74,6 +95,7 @@ subscriptionRoutes.get(
   auth,
   tenant,
   adminOnly,
+  activeSubscriptionRequester,
   validateQuery(adminSubscriptionListQuerySchema),
   adminListSubscriptionsController,
 );
@@ -82,6 +104,7 @@ subscriptionRoutes.get(
   auth,
   tenant,
   adminOnly,
+  activeSubscriptionRequester,
   validateQuery(deliveryBoardQuerySchema),
   todaySupplyController,
 );
@@ -115,6 +138,7 @@ subscriptionRoutes.get(
   auth,
   tenant,
   adminOnly,
+  activeSubscriptionRequester,
   validateParams(subscriptionUserParamSchema),
   activeForUserController,
 );
@@ -174,9 +198,9 @@ subscriptionRoutes.post(
   auth,
   tenant,
   deliveryOrAdmin,
-  idempotency,
   validateParams(subscriptionIdParamSchema),
   validateBody(recordDeliveryOutcomeSchema),
+  operationalReplay(DELIVERY_CAPABILITIES.fulfill),
   recordDeliveryOutcomeController,
 );
 subscriptionRoutes.delete(
@@ -188,20 +212,23 @@ subscriptionRoutes.delete(
   deleteDeliveryEntryController,
 );
 
-// Customer / agent routes
+// Customer subscription routes
 subscriptionRoutes.post(
   '/',
   auth,
   tenant,
+  customerOrAdmin,
+  activeSubscriptionRequester,
   idempotency,
   validateBody(createSubscriptionSchema),
   createSubscriptionController,
 );
-subscriptionRoutes.get('/', auth, tenant, listMySubscriptionsController);
+subscriptionRoutes.get('/', auth, tenant, customerOrAdmin, listMySubscriptionsController);
 subscriptionRoutes.get(
   '/:id',
   auth,
   tenant,
+  customerOrAdmin,
   validateParams(subscriptionIdParamSchema),
   getSubscriptionController,
 );
@@ -209,6 +236,7 @@ subscriptionRoutes.put(
   '/:id',
   auth,
   tenant,
+  customerOrAdmin,
   validateParams(subscriptionIdParamSchema),
   validateBody(updateSubscriptionSchema),
   updateSubscriptionController,
@@ -217,6 +245,7 @@ subscriptionRoutes.put(
   '/:id/pause',
   auth,
   tenant,
+  customerOrAdmin,
   validateParams(subscriptionIdParamSchema),
   validateBody(pauseSubscriptionSchema),
   pauseSubscriptionController,
@@ -225,6 +254,7 @@ subscriptionRoutes.put(
   '/:id/resume',
   auth,
   tenant,
+  customerOrAdmin,
   validateParams(subscriptionIdParamSchema),
   resumeSubscriptionController,
 );
@@ -232,6 +262,7 @@ subscriptionRoutes.put(
   '/:id/cancel',
   auth,
   tenant,
+  customerOrAdmin,
   validateParams(subscriptionIdParamSchema),
   cancelSubscriptionController,
 );
@@ -239,6 +270,7 @@ subscriptionRoutes.put(
   '/:id/skip',
   auth,
   tenant,
+  customerOrAdmin,
   validateParams(subscriptionIdParamSchema),
   validateBody(skipSubscriptionSchema),
   skipSubscriptionController,
@@ -247,6 +279,7 @@ subscriptionRoutes.put(
   '/:id/unskip',
   auth,
   tenant,
+  customerOrAdmin,
   validateParams(subscriptionIdParamSchema),
   validateBody(skipSubscriptionSchema),
   unskipSubscriptionController,
@@ -255,6 +288,7 @@ subscriptionRoutes.put(
   '/:id/vacation',
   auth,
   tenant,
+  customerOrAdmin,
   validateParams(subscriptionIdParamSchema),
   validateBody(vacationSubscriptionSchema),
   setVacationController,
@@ -263,13 +297,16 @@ subscriptionRoutes.delete(
   '/:id/vacation',
   auth,
   tenant,
+  customerOrAdmin,
   validateParams(subscriptionIdParamSchema),
   cancelVacationController,
 );
+// Operational delivery outcome routes
 subscriptionRoutes.post(
   '/:id/delivery-outcome',
   auth,
   tenant,
+  deliveryOrAdmin,
   validateParams(subscriptionIdParamSchema),
   validateBody(agentDeliveryOutcomeSchema),
   agentDeliveryOutcomeController,
@@ -278,6 +315,7 @@ subscriptionRoutes.post(
   '/:id/mark-delivered',
   auth,
   tenant,
+  deliveryOrAdmin,
   validateParams(subscriptionIdParamSchema),
   markDeliveredController,
 );

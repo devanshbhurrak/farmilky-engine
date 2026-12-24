@@ -3,7 +3,7 @@ import { dbOnly, tenantSlug } from './helpers.js';
 import { AppError } from '../../shared/middleware/errorHandler.js';
 import { toDateOnlyString, istToday } from '../../shared/utils/dateUtils.js';
 
-describe('Central Ledger & Settlement Engine Integration Suite', () => {
+dbOnly('Central Ledger & Settlement Engine Integration Suite', () => {
   it('delivers with on-the-spot payment: records debit, credit, and targeted settlement atomically', async () => {
     const { TenantService } = await import('../../modules/tenants/tenant.service.js');
     const { AuthService } = await import('../../modules/users/user.service.js');
@@ -56,7 +56,7 @@ describe('Central Ledger & Settlement Engine Integration Suite', () => {
         startDate: today,
         pricePerPacket: 60,
       } as never,
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     // Record delivery outcome with paymentCollected = ₹120 (Cash)
@@ -75,7 +75,7 @@ describe('Central Ledger & Settlement Engine Integration Suite', () => {
           paymentMethod: 'cash',
         },
       },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     expect(outcome.delivery.status).toBe('delivered');
@@ -147,7 +147,7 @@ describe('Central Ledger & Settlement Engine Integration Suite', () => {
         startDate: today,
         pricePerPacket: 100,
       } as never,
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     // Delivery 1: Unpaid (₹100 outstanding)
@@ -162,7 +162,7 @@ describe('Central Ledger & Settlement Engine Integration Suite', () => {
         deliverySlot: 'morning',
         status: 'delivered',
       },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     // Delivery 2: Paid on the spot with ₹150 for a ₹100 delivery (₹50 excess)
@@ -182,7 +182,7 @@ describe('Central Ledger & Settlement Engine Integration Suite', () => {
           paymentMethod: 'cash',
         },
       },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     // Delivery 1 must still be UNPAID with ₹100 outstanding (zero leak invariant)

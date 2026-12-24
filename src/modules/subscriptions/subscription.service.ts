@@ -1,7 +1,10 @@
 import { db } from '../../shared/db/client.js';
+import { assertOperationalActor, assertCorrectionOrConflict, assertDeliveryAssignment, deliveryAssignmentCondition, assignedDeliveryIndexes, authorizeLegacyOutcome, type LegacyDeliveryActor, DELIVERY_CAPABILITIES } from '../deliveries/delivery.authorization.js';
+import { lockReferenceRow } from '../deliveries/delivery.repository.js';
 import { withTransaction } from '../../shared/db/transaction.js';
 import { users } from '../../shared/db/schema/users.js';
-import { eq, sql } from 'drizzle-orm';
+import { subscriptions } from '../../shared/db/schema/subscriptions.js';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { enqueueWhatsAppNotification } from '../whatsapp/whatsapp.service.js';
 
 function notifySubscriptionEvent(
@@ -32,7 +35,7 @@ function notifySubscriptionEvent(
 }
 import { AppError } from '../../shared/middleware/errorHandler.js';
 import { logger } from '../../shared/utils/logger.js';
-import type { DBOrTx, DrizzleTx } from '../../shared/types/index.js';
+import type { AuthUser, DBOrTx, DrizzleTx } from '../../shared/types/index.js';
 import {
   addDays,
   differenceInCalendarDays,
@@ -53,10 +56,12 @@ import { decrementVariantStock, resolvePrice } from '../products/product.service
 import { decrementProductStockRow, findOrderItemsForBoard, incrementProductStockRow, type Order } from '../orders/order.repository.js';
 import { getTenantSettings } from '../tenants/tenant.settings.js';
 import { findUserById } from '../users/user.repository.js';
+import { findAreaById } from '../areas/area.repository.js';
 import { transactionService } from '../transactions/transaction.service.js';
 import { sumActiveByParty } from '../transactions/transaction.repository.js';
 import {
   findDeliveryLedgerForDate,
+  findDeliveryByReference,
   findDeliveryItemsByDeliveryIds,
   insertDeliveryIfAbsent,
 } from '../deliveries/delivery.repository.js';
@@ -199,11 +204,42 @@ async function syncSingleSlotQuantity(
   }
 }
 
-function assertOwnerOrAdmin(sub: Subscription, requesterId: string | undefined, isAdmin: boolean) {
-  if (isAdmin) return;
-  if (!requesterId || sub.userId !== requesterId) {
+export async function assertSubscriptionRequester(
+  tenantId: string,
+  requester: AuthUser,
+  dbOrTx: DBOrTx = db,
+  adminRequired = false,
+): Promise<void> {
+  if (
+    !requester?.id ||
+    requester.tenantId !== tenantId ||
+    (requester.role !== 'admin' && (adminRequired || requester.role !== 'customer'))
+  ) {
     throw new AppError('Forbidden', 403);
   }
+  const account = await findUserById(requester.id, tenantId, dbOrTx);
+  if (!account || !account.isActive || account.role !== requester.role) {
+    throw new AppError('Forbidden', 403);
+  }
+}
+
+function assertOwnerOrAdmin(ownerId: string, requester: AuthUser) {
+  if (requester.role !== 'admin' && ownerId !== requester.id) {
+    throw new AppError('Forbidden', 403);
+  }
+}
+
+async function loadAuthorizedSubscription(
+  tenantId: string,
+  subscriptionId: string,
+  requester: AuthUser,
+  dbOrTx: DBOrTx,
+  adminRequired = false,
+) {
+  await assertSubscriptionRequester(tenantId, requester, dbOrTx, adminRequired);
+  const sub = await loadSubscription(tenantId, subscriptionId, dbOrTx);
+  assertOwnerOrAdmin(sub.userId, requester);
+  return sub;
 }
 
 async function audit(
@@ -383,10 +419,24 @@ export async function createSubscription(
   tenantId: string,
   userId: string,
   input: CreateSubscriptionInput & { customPrice?: number },
-  adminId?: string | null,
+  requester: AuthUser,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DBOrTx) => {
+    await assertSubscriptionRequester(tenantId, requester, t);
+    assertOwnerOrAdmin(userId, requester);
+    if (requester.role !== 'admin' && input.customPrice !== undefined) {
+      throw new AppError('Forbidden', 403);
+    }
+    if (requester.role === 'admin') {
+      const customer = await findUserById(userId, tenantId, t);
+      if (!customer || customer.role !== 'customer') {
+        throw new AppError('Customer not found', 404);
+      }
+    }
+    if (input.areaId && !(await findAreaById(tenantId, input.areaId, t))) {
+      throw new AppError('Area not found', 404);
+    }
     const holidays = await getHolidayDateSet(tenantId, t);
     const { variant } = await resolveSubscriptionVariant(
       tenantId,
@@ -449,7 +499,7 @@ export async function createSubscription(
         isCustomPrice: isCustom,
         status: 'active',
         skippedDates: [],
-        createdById: adminId ?? userId,
+        createdById: requester.id,
       },
       t,
     );
@@ -463,7 +513,7 @@ export async function createSubscription(
       t,
     );
     await audit(tenantId, sub.id, 'created', {}, snapshotOf(sub, slotRows), {
-      changedById: adminId ?? userId,
+      changedById: requester.id,
     }, t);
     return sub;
   };
@@ -475,10 +525,11 @@ export async function createSubscription(
 export async function adminCreateSubscription(
   tenantId: string,
   input: AdminCreateSubscriptionInput,
-  adminId: string,
+  requester: AuthUser,
   tx?: DrizzleTx,
 ) {
-  return createSubscription(tenantId, input.userId, input, adminId, tx);
+  if (requester?.role !== 'admin') throw new AppError('Forbidden', 403);
+  return createSubscription(tenantId, input.userId, input, requester, tx);
 }
 
 // ---------- delivery outcomes ----------
@@ -487,25 +538,14 @@ export async function recordDeliveryOutcome(
   subscriptionId: string,
   tenantId: string,
   params: DeliveryOutcomeInput,
-  actorId: string,
+  actor: LegacyDeliveryActor,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DrizzleTx) => {
+    if (!actor) throw new AppError('Forbidden', 403);
+    if ('id' in actor) await assertOperationalActor(tenantId, actor, DELIVERY_CAPABILITIES.fulfill, t);
+    await lockReferenceRow(tenantId, 'subscription', subscriptionId, t);
     const sub = await loadSubscription(tenantId, subscriptionId, t);
-    if (params.deliveryDate > todayStr()) {
-      throw new AppError('Delivery outcomes cannot be recorded for a future date', 422);
-    }
-    const chargeable =
-      params.status === 'delivered' || params.status === 'partial' || params.status === 'extra';
-    // Money may only move for active subscriptions. Operational history
-    // (skipped/failed) is still recorded so manifests stay accurate.
-    if (chargeable && sub.status !== 'active') {
-      throw new AppError('Only active subscriptions can be billed for a delivery', 409);
-    }
-    if ((params.status === 'failed' || params.status === 'skipped') && !params.reason?.trim()) {
-      throw new AppError('A reason is required for failed/skipped outcomes', 422);
-    }
-
     // Resolve which slot this outcome belongs to and its scheduled quantity.
     // Single-slot subscriptions default to their only slot; multi-slot ones
     // require an explicit `slot`.
@@ -521,7 +561,27 @@ export async function recordDeliveryOutcome(
     } else {
       throw new AppError('Multiple slots configured — specify `slot` (morning or evening)', 422);
     }
+    const actorId = await authorizeLegacyOutcome(tenantId, actor, { customerId: sub.userId, type: 'subscription', referenceId: subscriptionId, deliveryDate: params.deliveryDate, deliverySlot: slot, status: params.status }, t);
+    if (params.deliveryDate > todayStr()) {
+      throw new AppError('Delivery outcomes cannot be recorded for a future date', 422);
+    }
+    const chargeable =
+      params.status === 'delivered' || params.status === 'partial' || params.status === 'extra';
+    // Money may only move for active subscriptions. Operational history
+    // (skipped/failed) is still recorded so manifests stay accurate.
+    if (chargeable && sub.status !== 'active') {
+      throw new AppError('Only active subscriptions can be billed for a delivery', 409);
+    }
+    if ((params.status === 'failed' || params.status === 'skipped') && !params.reason?.trim()) {
+      throw new AppError('A reason is required for failed/skipped outcomes', 422);
+    }
+
     const slotQty = slotConfig.find((c) => c.slot === slot)!.qty;
+    const unified = await findDeliveryByReference(tenantId, 'subscription', subscriptionId, params.deliveryDate, slot, t);
+    if (unified && unified.status !== 'pending') {
+      if (!('id' in actor)) throw new AppError('Delivery outcome already recorded', 409);
+      await assertCorrectionOrConflict(tenantId, actor, t);
+    }
     let ledgerChanged = false;
 
     const existing = await findDeliveryBySubscriptionAndDate(
@@ -532,6 +592,8 @@ export async function recordDeliveryOutcome(
       t,
     );
     if (existing) {
+      if (!('id' in actor)) throw new AppError('Delivery outcome already recorded', 409);
+      await assertCorrectionOrConflict(tenantId, actor, t);
       if (isChargeableOutcome(existing.status)) {
         const linked = await findActiveTransactionByReference(
           tenantId,
@@ -544,7 +606,7 @@ export async function recordDeliveryOutcome(
             linked.id,
             tenantId,
             params.reason?.trim() ? params.reason : 'Delivery outcome re-recorded',
-            actorId,
+            actor.id,
             t,
           );
           ledgerChanged = true;
@@ -675,7 +737,7 @@ export async function recordAgentDeliveryOutcome(
   subscriptionId: string,
   tenantId: string,
   input: AgentDeliveryOutcomeInput,
-  actorId: string,
+  actor: AuthUser,
   tx?: DrizzleTx,
 ) {
   return recordDeliveryOutcome(
@@ -688,7 +750,7 @@ export async function recordAgentDeliveryOutcome(
       ...(input.slot ? { slot: input.slot } : {}),
       ...(input.reason ? { reason: input.reason } : {}),
     },
-    actorId,
+    actor,
     tx,
   );
 }
@@ -696,14 +758,14 @@ export async function recordAgentDeliveryOutcome(
 export async function markDeliveredToday(
   subscriptionId: string,
   tenantId: string,
-  actorId: string,
+  actor: AuthUser,
   tx?: DrizzleTx,
 ) {
   return recordDeliveryOutcome(
     subscriptionId,
     tenantId,
     { deliveryDate: todayStr(), status: 'delivered' },
-    actorId,
+    actor,
     tx,
   );
 }
@@ -712,10 +774,13 @@ export async function deleteDeliveryHistoryEntry(
   subscriptionId: string,
   entryId: string,
   tenantId: string,
-  adminId: string,
+  actor: AuthUser,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DrizzleTx) => {
+    await assertSubscriptionRequester(tenantId, actor, t, true);
+    const adminId = actor.id;
+    await lockReferenceRow(tenantId, 'subscription', subscriptionId, t);
     const sub = await loadSubscription(tenantId, subscriptionId, t);
     const entry = await findDeliveryById(tenantId, subscriptionId, entryId, t);
     if (!entry) throw new AppError('Delivery entry not found', 404);
@@ -785,11 +850,11 @@ export async function scheduleSubscriptionChange(
   tenantId: string,
   subscriptionId: string,
   input: ScheduleChangeInput,
-  actorId: string,
+  requester: AuthUser,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DBOrTx) => {
-    const sub = await loadSubscription(tenantId, subscriptionId, t);
+    const sub = await loadAuthorizedSubscription(tenantId, subscriptionId, requester, t, true);
     if (sub.status !== 'active') {
       throw new AppError('Only active subscriptions can have scheduled changes', 409);
     }
@@ -854,7 +919,7 @@ export async function scheduleSubscriptionChange(
         scheduledCustomDays: updated!.scheduledCustomDays,
         scheduledChangeDate: updated!.scheduledChangeDate,
       },
-      { effectiveDate: input.effectiveDate, changedById: actorId },
+      { effectiveDate: input.effectiveDate, changedById: requester.id },
       t,
     );
     return updated;
@@ -866,11 +931,11 @@ export async function scheduleSubscriptionChange(
 export async function cancelScheduledChange(
   tenantId: string,
   subscriptionId: string,
-  actorId: string,
+  requester: AuthUser,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DBOrTx) => {
-    const sub = await loadSubscription(tenantId, subscriptionId, t);
+    const sub = await loadAuthorizedSubscription(tenantId, subscriptionId, requester, t, true);
     const updated = await updateSubscriptionRow(
       tenantId,
       subscriptionId,
@@ -904,7 +969,7 @@ export async function cancelScheduledChange(
         scheduledCustomDays: null,
         scheduledChangeDate: null,
       },
-      { reason: 'Scheduled change cancelled', changedById: actorId },
+      { reason: 'Scheduled change cancelled', changedById: requester.id },
       t,
     );
     return updated;
@@ -919,11 +984,11 @@ export async function setVacation(
   tenantId: string,
   subscriptionId: string,
   input: { vacationFrom: string; vacationUntil: string },
-  actorId: string,
+  requester: AuthUser,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DBOrTx) => {
-    const sub = await loadSubscription(tenantId, subscriptionId, t);
+    const sub = await loadAuthorizedSubscription(tenantId, subscriptionId, requester, t);
     if (sub.status !== 'active') {
       throw new AppError('Only active subscriptions can take a vacation', 409);
     }
@@ -972,7 +1037,7 @@ export async function setVacation(
         vacationUntil: input.vacationUntil,
         nextDeliveryDate: updated!.nextDeliveryDate,
       },
-      { changedById: actorId },
+      { changedById: requester.id },
       t,
     );
     return updated;
@@ -984,11 +1049,11 @@ export async function setVacation(
 export async function cancelVacation(
   tenantId: string,
   subscriptionId: string,
-  actorId: string,
+  requester: AuthUser,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DBOrTx) => {
-    const sub = await loadSubscription(tenantId, subscriptionId, t);
+    const sub = await loadAuthorizedSubscription(tenantId, subscriptionId, requester, t);
     const updated = await updateSubscriptionRow(
       tenantId,
       subscriptionId,
@@ -1015,7 +1080,7 @@ export async function cancelVacation(
       'schedule',
       { vacationFrom: sub.vacationFrom, vacationUntil: sub.vacationUntil },
       { vacationFrom: null, vacationUntil: null, nextDeliveryDate: final!.nextDeliveryDate },
-      { reason: 'Vacation cancelled', changedById: actorId },
+      { reason: 'Vacation cancelled', changedById: requester.id },
       t,
     );
     return final;
@@ -1028,11 +1093,11 @@ export async function skipDeliveryDate(
   tenantId: string,
   subscriptionId: string,
   date: string,
-  actorId: string,
+  requester: AuthUser,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DBOrTx) => {
-    const sub = await loadSubscription(tenantId, subscriptionId, t);
+    const sub = await loadAuthorizedSubscription(tenantId, subscriptionId, requester, t);
     if (sub.status !== 'active') {
       throw new AppError('Only active subscriptions can skip a delivery', 409);
     }
@@ -1053,7 +1118,7 @@ export async function skipDeliveryDate(
       'schedule',
       { skippedDates: sub.skippedDates, nextDeliveryDate: sub.nextDeliveryDate },
       { skippedDates: skipped, nextDeliveryDate: updated!.nextDeliveryDate },
-      { reason: `Skipped ${date}`, changedById: actorId },
+      { reason: `Skipped ${date}`, changedById: requester.id },
       t,
     );
     return updated;
@@ -1066,11 +1131,11 @@ export async function unskipDeliveryDate(
   tenantId: string,
   subscriptionId: string,
   date: string,
-  actorId: string,
+  requester: AuthUser,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DBOrTx) => {
-    const sub = await loadSubscription(tenantId, subscriptionId, t);
+    const sub = await loadAuthorizedSubscription(tenantId, subscriptionId, requester, t);
     const skipped = (sub.skippedDates ?? []).filter((d) => d !== date);
     const patch: Partial<Subscription> = { skippedDates: skipped };
     // Restore service for the unskipped date when it precedes the current
@@ -1088,7 +1153,7 @@ export async function unskipDeliveryDate(
       'schedule',
       { skippedDates: sub.skippedDates, nextDeliveryDate: sub.nextDeliveryDate },
       { skippedDates: skipped, nextDeliveryDate: updated!.nextDeliveryDate },
-      { reason: `Unskipped ${date}`, changedById: actorId },
+      { reason: `Unskipped ${date}`, changedById: requester.id },
       t,
     );
     return updated;
@@ -1151,12 +1216,12 @@ export async function pauseSubscription(
   tenantId: string,
   subscriptionId: string,
   reason: string | undefined,
-  actorId: string,
+  requester: AuthUser,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DBOrTx) => {
-    const sub = await loadSubscription(tenantId, subscriptionId, t);
-    return pauseOne(t, tenantId, sub, reason, actorId);
+    const sub = await loadAuthorizedSubscription(tenantId, subscriptionId, requester, t);
+    return pauseOne(t, tenantId, sub, reason, requester.id);
   };
   const result = tx ? await run(tx) : await withTransaction((t) => run(t));
   if (result) {
@@ -1168,13 +1233,13 @@ export async function pauseSubscription(
 export async function resumeSubscription(
   tenantId: string,
   subscriptionId: string,
-  actorId: string,
+  requester: AuthUser,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DBOrTx) => {
-    const sub = await loadSubscription(tenantId, subscriptionId, t);
+    const sub = await loadAuthorizedSubscription(tenantId, subscriptionId, requester, t);
     const holidays = await getHolidayDateSet(tenantId, t);
-    return resumeOne(t, tenantId, sub, actorId, holidays);
+    return resumeOne(t, tenantId, sub, requester.id, holidays);
   };
   const result = tx ? await run(tx) : await withTransaction((t) => run(t));
   if (result) {
@@ -1186,11 +1251,11 @@ export async function resumeSubscription(
 export async function cancelSubscription(
   tenantId: string,
   subscriptionId: string,
-  actorId: string,
+  requester: AuthUser,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DBOrTx) => {
-    const sub = await loadSubscription(tenantId, subscriptionId, t);
+    const sub = await loadAuthorizedSubscription(tenantId, subscriptionId, requester, t);
     if (sub.status === 'cancelled') throw new AppError('Subscription is already cancelled', 400);
     const updated = await updateSubscriptionRow(
       tenantId,
@@ -1204,7 +1269,7 @@ export async function cancelSubscription(
       'status',
       snapshotOf(sub),
       snapshotOf(updated!),
-      { reason: 'Cancelled', changedById: actorId },
+      { reason: 'Cancelled', changedById: requester.id },
       t,
     );
     return updated;
@@ -1216,27 +1281,31 @@ export async function cancelSubscription(
 export async function bulkPauseSubscriptions(
   tenantId: string,
   ids: string[],
-  actorId: string,
+  requester: AuthUser,
   reason?: string,
 ) {
   return withTransaction(async (t) => {
+    await assertSubscriptionRequester(tenantId, requester, t, true);
+    const subs = await listSubscriptionsByIds(tenantId, ids, t);
+    if (subs.length !== new Set(ids).size) throw new AppError('Subscription not found', 404);
     let updated = 0;
-    for (const id of [...new Set(ids)]) {
-      const sub = await loadSubscription(tenantId, id, t);
-      await pauseOne(t, tenantId, sub, reason, actorId);
+    for (const sub of subs) {
+      await pauseOne(t, tenantId, sub, reason, requester.id);
       updated += 1;
     }
     return { updated };
   });
 }
 
-export async function bulkResumeSubscriptions(tenantId: string, ids: string[], actorId: string) {
+export async function bulkResumeSubscriptions(tenantId: string, ids: string[], requester: AuthUser) {
   return withTransaction(async (t) => {
+    await assertSubscriptionRequester(tenantId, requester, t, true);
+    const subs = await listSubscriptionsByIds(tenantId, ids, t);
+    if (subs.length !== new Set(ids).size) throw new AppError('Subscription not found', 404);
     const holidays = await getHolidayDateSet(tenantId, t);
     let updated = 0;
-    for (const id of [...new Set(ids)]) {
-      const sub = await loadSubscription(tenantId, id, t);
-      await resumeOne(t, tenantId, sub, actorId, holidays);
+    for (const sub of subs) {
+      await resumeOne(t, tenantId, sub, requester.id, holidays);
       updated += 1;
     }
     return { updated };
@@ -1248,14 +1317,12 @@ export async function bulkResumeSubscriptions(tenantId: string, ids: string[], a
 export async function updateSubscriptionSchedule(
   tenantId: string,
   subscriptionId: string,
-  requesterId: string,
+  requester: AuthUser,
   input: { quantityPerDelivery?: number; deliverySchedule?: string; customDays?: string[] },
-  isAdmin = false,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DBOrTx) => {
-    const sub = await loadSubscription(tenantId, subscriptionId, t);
-    assertOwnerOrAdmin(sub, requesterId, isAdmin);
+    const sub = await loadAuthorizedSubscription(tenantId, subscriptionId, requester, t);
     const patch: Partial<Subscription> = {};
     if (input.quantityPerDelivery !== undefined) {
       const slotRows = await listSubscriptionSlots(tenantId, subscriptionId, t);
@@ -1302,7 +1369,7 @@ export async function updateSubscriptionSchedule(
     const after = snapshotOf(updated!);
     if (before.quantityPerDelivery !== after.quantityPerDelivery) {
       await audit(tenantId, subscriptionId, 'quantity', before, after, {
-        changedById: requesterId,
+        changedById: requester.id,
       }, t);
     }
     if (
@@ -1310,7 +1377,7 @@ export async function updateSubscriptionSchedule(
       JSON.stringify(before.customDays) !== JSON.stringify(after.customDays)
     ) {
       await audit(tenantId, subscriptionId, 'schedule', before, after, {
-        changedById: requesterId,
+        changedById: requester.id,
       }, t);
     }
     return updated;
@@ -1323,11 +1390,14 @@ export async function adminUpdateSubscription(
   tenantId: string,
   subscriptionId: string,
   input: AdminUpdateSubscriptionInput,
-  adminId: string,
+  requester: AuthUser,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DBOrTx) => {
-    const sub = await loadSubscription(tenantId, subscriptionId, t);
+    const sub = await loadAuthorizedSubscription(tenantId, subscriptionId, requester, t, true);
+    if (input.areaId && !(await findAreaById(tenantId, input.areaId, t))) {
+      throw new AppError('Area not found', 404);
+    }
     const patch: Partial<Subscription> = {};
     const before = snapshotOf(sub);
 
@@ -1478,7 +1548,7 @@ export async function adminUpdateSubscription(
                   ? 'status'
                   : 'correction';
     await audit(tenantId, subscriptionId, changeType, before, after, {
-      changedById: adminId,
+      changedById: requester.id,
     }, t);
     return updated;
   };
@@ -1490,11 +1560,11 @@ export async function adminUpdateSubscriptionStatus(
   tenantId: string,
   subscriptionId: string,
   status: 'active' | 'paused' | 'cancelled',
-  adminId: string,
+  requester: AuthUser,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DBOrTx) => {
-    const sub = await loadSubscription(tenantId, subscriptionId, t);
+    const sub = await loadAuthorizedSubscription(tenantId, subscriptionId, requester, t, true);
     const holidays = status === 'active' ? await getHolidayDateSet(tenantId, t) : null;
     const updated = await updateSubscriptionRow(
       tenantId,
@@ -1516,7 +1586,7 @@ export async function adminUpdateSubscriptionStatus(
       'status',
       snapshotOf(sub),
       snapshotOf(updated!),
-      { changedById: adminId },
+      { changedById: requester.id },
       t,
     );
     return updated;
@@ -1537,25 +1607,26 @@ export async function adminUpdateSubscriptionStatus(
 
 export async function listMySubscriptions(
   tenantId: string,
-  userId: string,
+  requester: AuthUser,
   dbOrTx: DBOrTx = db,
 ) {
-  const subs = await listSubscriptionsByUser(tenantId, userId, dbOrTx);
-  const pendingAmount = await sumActiveByParty(tenantId, 'customer', userId, dbOrTx);
+  await assertSubscriptionRequester(tenantId, requester, dbOrTx);
+  const subs = await listSubscriptionsByUser(tenantId, requester.id, dbOrTx);
+  const pendingAmount = await sumActiveByParty(tenantId, 'customer', requester.id, dbOrTx);
   return subs.map((s) => ({ ...s, pendingAmount }));
 }
 
 export async function getSubscriptionById(
   tenantId: string,
   subscriptionId: string,
-  requester: { id?: string; isAdmin: boolean },
+  requester: AuthUser,
   dbOrTx: DBOrTx = db,
+  filters?: { startDate?: string; endDate?: string },
 ) {
-  const sub = await loadSubscription(tenantId, subscriptionId, dbOrTx);
-  assertOwnerOrAdmin(sub, requester.id, requester.isAdmin);
+  const sub = await loadAuthorizedSubscription(tenantId, subscriptionId, requester, dbOrTx);
   const [slots, deliveries, changes, product, customer] = await Promise.all([
     listSubscriptionSlots(tenantId, subscriptionId, dbOrTx),
-    listDeliveriesBySubscription(tenantId, subscriptionId, dbOrTx),
+    listDeliveriesBySubscription(tenantId, subscriptionId, dbOrTx, filters),
     listSubscriptionChanges(tenantId, subscriptionId, dbOrTx),
     findProductById(tenantId, sub.productId, dbOrTx),
     findUserById(sub.userId, tenantId, dbOrTx),
@@ -1578,11 +1649,10 @@ export async function getSubscriptionById(
 export async function assertSubscriptionAccess(
   tenantId: string,
   subscriptionId: string,
-  requester: { id?: string; isAdmin: boolean },
+  requester: AuthUser,
   dbOrTx: DBOrTx = db,
 ): Promise<void> {
-  const sub = await loadSubscription(tenantId, subscriptionId, dbOrTx);
-  assertOwnerOrAdmin(sub, requester.id, requester.isAdmin);
+  await loadAuthorizedSubscription(tenantId, subscriptionId, requester, dbOrTx);
 }
 
 export async function listSubscriptionsAdminService(
@@ -2255,45 +2325,57 @@ async function getExtraDeliveryLiters(
   tenantId: string,
   date: string,
   slot: DeliverySlot | undefined,
+  actor: AuthUser,
   dbOrTx: DBOrTx = db,
 ): Promise<{ deliveredLiters: number; scheduledLiters: number }> {
   try {
     const slotFilterD = slot ? sql`AND d.delivery_slot = ${slot}` : sql``;
     const slotFilterO = slot ? sql`AND o.delivery_slot = ${slot}` : sql``;
 
+    const instantScope = actor.role === 'admin' ? sql`` : sql`AND ${deliveryAssignmentCondition(tenantId, actor, {
+      customerId: sql`d.customer_id`, type: sql`d.type`, referenceId: sql`d.reference_id`,
+      deliveryDate: sql`d.delivery_date`, deliverySlot: sql`d.delivery_slot`,
+    })}`;
+    const orderScope = actor.role === 'admin' ? sql`` : sql`AND ${deliveryAssignmentCondition(tenantId, actor, {
+      customerId: sql`o.user_id`, type: 'order', referenceId: sql`o.id`,
+      deliveryDate: sql`o.delivery_date`, deliverySlot: sql`o.delivery_slot`,
+    })}`;
     const [instantRes, deliveredOrderRes] = await Promise.all([
       (dbOrTx as typeof db).execute(sql`
         SELECT
           d.status,
-          COALESCE(d.actual_quantity, d.scheduled_quantity, 0)::float8 AS actual_qty,
-          COALESCE(d.scheduled_quantity, 0)::float8 AS scheduled_qty,
+          COALESCE(i.delivered_quantity, i.quantity, 0)::float8 AS actual_qty,
+          COALESCE(i.quantity, 0)::float8 AS scheduled_qty,
           pv.quantity::float8 AS variant_qty,
           pv.unit AS variant_unit,
           p.unit AS product_unit
         FROM deliveries d
-        LEFT JOIN products p ON p.id = d.product_id
-        LEFT JOIN product_variants pv ON pv.id = d.variant_id
+        JOIN delivery_items i ON i.delivery_id = d.id
+        LEFT JOIN products p ON p.id = i.product_id AND p.tenant_id = d.tenant_id
+        LEFT JOIN product_variants pv ON pv.id = i.variant_id AND pv.tenant_id = d.tenant_id
         WHERE d.tenant_id = ${tenantId}
           AND d.delivery_date = ${date}
-          AND d.delivery_type = 'instant'
-          AND d.status != 'cancelled'
+          AND d.type = 'instant'
+          AND d.deleted_at IS NULL
           ${slotFilterD}
+          ${instantScope}
       `),
       (dbOrTx as typeof db).execute(sql`
         SELECT
-          COALESCE(oi.delivered_quantity, oi.quantity, 0)::float8 AS actual_qty,
+          COALESCE(oi.quantity, 0)::float8 AS actual_qty,
           COALESCE(oi.quantity, 0)::float8 AS scheduled_qty,
           pv.quantity::float8 AS variant_qty,
           pv.unit AS variant_unit,
           p.unit AS product_unit
         FROM orders o
         JOIN order_items oi ON oi.order_id = o.id
-        LEFT JOIN products p ON p.id = oi.product_id
-        LEFT JOIN product_variants pv ON pv.id = oi.variant_id
+        LEFT JOIN products p ON p.id = oi.product_id AND p.tenant_id = o.tenant_id
+        LEFT JOIN product_variants pv ON pv.id = oi.variant_id AND pv.tenant_id = o.tenant_id
         WHERE o.tenant_id = ${tenantId}
           AND o.delivery_date = ${date}
           AND o.order_status = 'delivered'
           ${slotFilterO}
+          ${orderScope}
       `),
     ]);
 
@@ -2351,13 +2433,14 @@ async function getExtraDeliveryLiters(
 export async function getDeliveryBoard(
   tenantId: string,
   opts: { date?: string; slot?: 'morning' | 'evening' },
-  orders: Order[] = [],
+  orders: Order[],
+  actor: AuthUser,
   dbOrTx: DBOrTx = db,
 ) {
+  await assertOperationalActor(tenantId, actor, DELIVERY_CAPABILITIES.view, dbOrTx);
   // Pending one-time orders are merged by the controller via the orders module.
   const date = opts.date ?? todayStr();
   const supply = await getTodaySupply(tenantId, opts, dbOrTx);
-
   // Materialize today's/past scheduled deliveries so the board is a stable
   // ledger (and previous-days shortages are visible), then include already
   // served deliveries that dropped out of the "due" window.
@@ -2375,8 +2458,38 @@ export async function getDeliveryBoard(
   }
 
   try {
-    await ensureSubscriptionDeliveryRows(tenantId, date, supply.items, opts.slot, dbOrTx, ledger, legacy);
+    await withTransaction(async (t) => {
+      await assertOperationalActor(tenantId, actor, DELIVERY_CAPABILITIES.view, t);
+      if (actor.role !== 'admin' && supply.items.length) {
+        const ids = supply.items.map(sub => sub.id);
+        await t.select({ id: subscriptions.id }).from(subscriptions)
+          .where(and(eq(subscriptions.tenantId, tenantId), inArray(subscriptions.id, ids)))
+          .orderBy(subscriptions.id).for('update');
+        const customerIds = [...new Set(supply.items.map(sub => sub.userId))];
+        await t.select({ id: users.id }).from(users)
+          .where(and(eq(users.tenantId, tenantId), inArray(users.id, customerIds)))
+          .orderBy(users.id).for('share');
+        const targets = supply.items.flatMap(sub => sub.slots.map(slot => ({
+          customerId: sub.userId, type: 'subscription' as const, referenceId: sub.id,
+          deliveryDate: date, deliverySlot: slot.slot,
+        })));
+        const allowed = await assignedDeliveryIndexes(tenantId, actor, targets, t, true);
+        const slotsBySubscription = new Map<string, Set<string>>();
+        for (const index of allowed) {
+          const target = targets[index];
+          const slots = slotsBySubscription.get(target.referenceId) ?? new Set<string>();
+          slots.add(target.deliverySlot);
+          slotsBySubscription.set(target.referenceId, slots);
+        }
+        supply.items = supply.items.flatMap(sub => {
+          const slots = sub.slots.filter(slot => slotsBySubscription.get(sub.id)?.has(slot.slot));
+          return slots.length ? [{ ...sub, slots }] : [];
+        });
+      }
+      await ensureSubscriptionDeliveryRows(tenantId, date, supply.items, opts.slot, t, ledger, legacy);
+    });
   } catch (err) {
+    if (err instanceof AppError) throw err;
     logger.warn({ err, tenantId, date }, 'ensureSubscriptionDeliveryRows failed');
   }
 
@@ -2404,7 +2517,15 @@ export async function getDeliveryBoard(
     entries = minimalBoardEntries(subs, orders);
   }
 
-  const extraLiters = await getExtraDeliveryLiters(tenantId, date, opts.slot, dbOrTx);
+  if (actor.role !== 'admin') {
+    const referencedEntries = entries.filter(entry => entry.subscriptionId || entry.orderId);
+    const allowed = await assignedDeliveryIndexes(tenantId, actor, referencedEntries.map(entry => ({
+      customerId: entry.userId, type: entry.type, referenceId: (entry.subscriptionId ?? entry.orderId)!,
+      deliveryDate: date, deliverySlot: entry.deliverySlot,
+    })), dbOrTx);
+    entries = referencedEntries.filter((_, index) => allowed.has(index));
+  }
+  const extraLiters = await getExtraDeliveryLiters(tenantId, date, opts.slot, actor, dbOrTx);
   const deliveredEntries = entries.filter((e) => e.deliveryStatus === 'delivered');
   const deliveredLiters = round2(
     deliveredEntries.reduce((sum, e) => sum + entryLiters(e, true), 0) + extraLiters.deliveredLiters,

@@ -56,7 +56,7 @@ dbOnly('returns flow', () => {
     const today = toDateOnlyString(istToday());
 
     // Record delivery outcome to mark as delivered → should create debit transaction
-    await recordDeliveryOutcome(tenantId, order.id, { status: 'delivered' }, adminId);
+    await recordDeliveryOutcome(tenantId, order.id, { status: 'delivered' }, { id: adminId, tenantId, role: 'admin' });
 
     const balanceAfterDelivery = await balanceOf();
     expect(balanceAfterDelivery).toBeGreaterThan(0); // debit was created
@@ -189,7 +189,7 @@ dbOnly('returns flow', () => {
       billingMode: 'pay_at_delivery',
     });
     const today = toDateOnlyString(istToday());
-    await recordDeliveryOutcome(tenantId, order.id, { status: 'delivered' }, adminId);
+    await recordDeliveryOutcome(tenantId, order.id, { status: 'delivered' }, { id: adminId, tenantId, role: 'admin' });
 
     const orderItems = (order as { items?: Array<{ id: string; quantity: number }> }).items;
     const items = orderItems?.map((i) => ({ orderItemId: i.id, quantity: i.quantity })) ?? [];
@@ -244,7 +244,7 @@ dbOnly('returns flow', () => {
       billingMode: 'pay_at_delivery',
     });
     const today = toDateOnlyString(istToday());
-    await recordDeliveryOutcome(tenantId, order.id, { status: 'delivered' }, adminId);
+    await recordDeliveryOutcome(tenantId, order.id, { status: 'delivered' }, { id: adminId, tenantId, role: 'admin' });
 
     const orderItems = (order as { items?: Array<{ id: string; quantity: number }> }).items;
     const items = orderItems?.map((i) => ({ orderItemId: i.id, quantity: i.quantity })) ?? [];

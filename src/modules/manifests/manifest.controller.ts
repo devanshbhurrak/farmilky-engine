@@ -78,10 +78,7 @@ export const updateManifestEntryController = async (c: Context) => {
   const user = c.get('user') as AuthUser;
   const params = c.get('params') as ManifestEntryParam;
   const body = c.get('body') as UpdateEntryInput;
-  const result = await updateManifestEntry(user.tenantId, params.entryId, body, {
-    id: user.id,
-    role: user.role,
-  });
+  const result = await updateManifestEntry(user.tenantId, params.entryId, body, user);
   if (result.manifest.id !== params.id) {
     throw new AppError('Entry not found in manifest.', 404);
   }

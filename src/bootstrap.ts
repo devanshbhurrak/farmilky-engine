@@ -12,6 +12,7 @@ import { createS3Storage } from './shared/storage/s3.js';
 import { initJobQueue, registerRecurringJobs } from './shared/jobs/index.js';
 import { registerProcessors } from './shared/jobs/registerProcessors.js';
 import { generateManifestsForDate } from './modules/manifests/manifest.service.js';
+import { backfillRolePermissions } from './modules/permissions/permission.service.js';
 import { istToday, toDateOnlyString } from './shared/utils/dateUtils.js';
 import { withTransaction } from './shared/db/transaction.js';
 
@@ -35,6 +36,11 @@ export function initStorage(): void {
 export async function buildApp() {
   validateEnv();
   await connectDB();
+
+  const permissionBackfill = await backfillRolePermissions();
+  if (permissionBackfill.tenantsUpdated > 0) {
+    logger.info({ ...permissionBackfill }, 'Backfilled role permission defaults');
+  }
 
   if (env.redisUrl) initCache(new RedisAdapter(env.redisUrl));
   else initCache();

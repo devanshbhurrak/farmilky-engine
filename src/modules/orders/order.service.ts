@@ -1,7 +1,12 @@
 import { db } from '../../shared/db/client.js';
+import { assertOperationalActor, assertDeliveryAssignment, authorizeLegacyOutcome, type LegacyDeliveryActor, DELIVERY_CAPABILITIES } from '../deliveries/delivery.authorization.js';
+import { lockReferenceRow } from '../deliveries/delivery.repository.js';
+import { findUserById } from '../users/user.repository.js';
+import { DELIVERY_ROLES } from '../../shared/constants/permissions.js';
+import { assertSubscriptionRequester } from '../subscriptions/subscription.service.js';
 import { withTransaction } from '../../shared/db/transaction.js';
 import { AppError } from '../../shared/middleware/errorHandler.js';
-import type { DBOrTx, DrizzleTx } from '../../shared/types/index.js';
+import type { AuthUser, DBOrTx, DrizzleTx } from '../../shared/types/index.js';
 import { round2, toDateOnlyString } from '../../shared/utils/dateUtils.js';
 import { clearCartItems, findCartByUser, findCartItems } from '../cart/cart.repository.js';
 import { findProductById, findVariantById } from '../products/product.repository.js';
@@ -238,15 +243,16 @@ export async function createAdminOrder(
 export async function cancelOrder(
   tenantId: string,
   orderId: string,
-  requesterId: string,
-  isAdmin: boolean,
+  requester: AuthUser,
   reason?: string,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DBOrTx) => {
+    await assertSubscriptionRequester(tenantId, requester, t);
+    await lockReferenceRow(tenantId, 'order', orderId, t);
     const order = await findOrderById(tenantId, orderId, t);
     if (!order) throw new AppError('Order not found', 404);
-    if (!isAdmin && order.userId !== requesterId) throw new AppError('Forbidden', 403);
+    if (requester.role !== 'admin' && order.userId !== requester.id) throw new AppError('Forbidden', 403);
     if (order.orderStatus !== 'placed' && order.orderStatus !== 'confirmed') {
       throw new AppError('Only placed or confirmed orders can be cancelled', 409);
     }
@@ -268,17 +274,24 @@ export async function recordDeliveryOutcome(
   tenantId: string,
   orderId: string,
   input: DeliveryOutcomeInput & { attemptDate?: string; effectiveDate?: string },
-  actorId: string,
+  actor: LegacyDeliveryActor,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DrizzleTx) => {
+    if (!actor) throw new AppError('Forbidden', 403);
+    if ('id' in actor) await assertOperationalActor(tenantId, actor, DELIVERY_CAPABILITIES.fulfill, t);
+    await lockReferenceRow(tenantId, 'order', orderId, t);
     const order = await findOrderById(tenantId, orderId, t);
     if (!order) throw new AppError('Order not found', 404);
-    if (order.orderStatus === 'cancelled') throw new AppError('Order is cancelled', 400);
     // Manifests carry their own date (possibly backdated); default to today.
     const attemptDate = input.attemptDate ?? toDateOnlyString(new Date());
     const effectiveDate = input.effectiveDate ?? attemptDate;
-    if (input.status === 'delivered' && order.orderStatus === 'delivered') {
+    const actorId = await authorizeLegacyOutcome(tenantId, actor, {
+      customerId: order.userId, type: 'order', referenceId: orderId,
+      deliveryDate: attemptDate, deliverySlot: order.deliverySlot, status: input.status,
+    }, t);
+    if (order.orderStatus === 'cancelled') throw new AppError('Order is cancelled', 400);
+    if (order.orderStatus === 'delivered' && (input.status === 'delivered' || !('id' in actor) || actor.role !== 'admin')) {
       throw new AppError('Order is already delivered', 409);
     }
     const attempt = await insertDeliveryAttempt(
@@ -329,11 +342,14 @@ export async function recordDeliveryOutcome(
 
 export async function createInstantDelivery(
   tenantId: string,
-  adminId: string,
+  actor: AuthUser,
   input: InstantDeliveryInput,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DrizzleTx) => {
+    await assertSubscriptionRequester(tenantId, actor, t, true);
+    const adminId = actor.id;
+    await assertDeliveryAssignment(tenantId, actor, { customerId: input.userId, type: 'instant', deliveryDate: toDateOnlyString(new Date()) }, t, true);
     const areaId = await resolveAreaId(tenantId, input.address?.pincode, t);
     const { rows, total } = await prepareItemsAndDecrementStock(tenantId, input.userId, input.items, t);
     const today = toDateOnlyString(new Date());
@@ -390,12 +406,25 @@ export async function updateOrderAdmin(
   tenantId: string,
   orderId: string,
   input: UpdateOrderInput,
-  actorId: string,
+  actor: AuthUser,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DrizzleTx) => {
+    const admin = actor.role === 'admin';
+    if (admin) await assertSubscriptionRequester(tenantId, actor, t, true);
+    else {
+      const status = input.status;
+      if (Object.keys(input).some((key) => key !== 'status') || (status !== 'delivered' && status !== 'cancelled')) {
+        throw new AppError('Forbidden', 403);
+      }
+      await assertOperationalActor(tenantId, actor, status === 'cancelled' ? DELIVERY_CAPABILITIES.cancel : DELIVERY_CAPABILITIES.fulfill, t);
+    }
+    await lockReferenceRow(tenantId, 'order', orderId, t);
     const order = await findOrderById(tenantId, orderId, t);
     if (!order) throw new AppError('Order not found', 404);
+    await assertDeliveryAssignment(tenantId, actor, { customerId: order.userId, type: 'order', referenceId: orderId, deliveryDate: order.deliveryDate ?? toDateOnlyString(new Date()), deliverySlot: order.deliverySlot }, t, true);
+    if (!admin && order.orderStatus === 'cancelled') throw new AppError('Order is cancelled', 409);
+    const actorId = actor.id;
     let syncUserId: string | null = null;
     let syncDate: string | undefined;
     const patch: UpdateOrderPatch = {};
@@ -404,7 +433,15 @@ export async function updateOrderAdmin(
     if (input.billingMode !== undefined) patch.billingMode = input.billingMode;
     if (input.deliveryDate !== undefined) patch.deliveryDate = input.deliveryDate;
     if (input.deliverySlot !== undefined) patch.deliverySlot = input.deliverySlot;
-    if (input.assignedAgentId !== undefined) patch.assignedAgentId = input.assignedAgentId;
+    if (input.assignedAgentId !== undefined) {
+      if (input.assignedAgentId !== null) {
+        const assignee = await findUserById(input.assignedAgentId, tenantId, t);
+        if (!assignee || !assignee.isActive || (!DELIVERY_ROLES.has(assignee.role) && assignee.role !== 'admin')) {
+          throw new AppError('Delivery assignee not found', 404);
+        }
+      }
+      patch.assignedAgentId = input.assignedAgentId;
+    }
     if (input.addressStreet !== undefined) patch.addressStreet = input.addressStreet;
     if (input.addressCity !== undefined) patch.addressCity = input.addressCity;
     if (input.addressState !== undefined) patch.addressState = input.addressState;

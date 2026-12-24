@@ -105,6 +105,8 @@ export const supplierListQuerySchema = z.object({
 export const supplierPassbookQuerySchema = z.object({
   page: z.string().optional(),
   limit: z.string().optional(),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
 });
 
 export type CreateSupplierInput = z.infer<typeof createSupplierSchema>;

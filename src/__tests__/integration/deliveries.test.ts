@@ -54,7 +54,7 @@ async function createSubDeliveryContext(slug: string) {
     tenantId,
     userId,
     { productId: product.id, variantId, quantityPerDelivery: 2, deliverySlot: 'morning' } as never,
-    adminId,
+    { id: adminId, tenantId, role: 'admin' },
   );
   return { tenantId, adminId, userId, product, variantId, sub };
 }
@@ -84,7 +84,7 @@ dbOnly('deliveries – subscription workflow', () => {
         deliverySlot: 'morning',
         status: 'delivered',
       },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     expect(result.transactionId).toBeTruthy();
@@ -102,14 +102,14 @@ dbOnly('deliveries – subscription workflow', () => {
     const first = await recordDeliveryOutcome(
       tenantId,
       { customerId: userId, type: 'subscription', referenceType: 'subscription', referenceId: sub.id, deliveryDate: today, deliverySlot: 'morning', status: 'delivered', idempotencyKey: key },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
     expect(await getBalance(userId)).toBe(120);
 
     const second = await recordDeliveryOutcome(
       tenantId,
       { customerId: userId, type: 'subscription', referenceType: 'subscription', referenceId: sub.id, deliveryDate: today, deliverySlot: 'morning', status: 'delivered', idempotencyKey: key },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
     expect(second.transactionId).toBeNull();
     expect(second.delivery.id).toBe(first.delivery.id);
@@ -124,7 +124,7 @@ dbOnly('deliveries – subscription workflow', () => {
     const first = await recordDeliveryOutcome(
       tenantId,
       { customerId: userId, type: 'subscription', referenceType: 'subscription', referenceId: sub.id, deliveryDate: today, deliverySlot: 'morning', status: 'delivered' },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
     expect(await getBalance(userId)).toBe(120);
 
@@ -132,7 +132,7 @@ dbOnly('deliveries – subscription workflow', () => {
       tenantId,
       first.delivery.id,
       { status: 'partial', actualQuantity: 1, pricePerPacket: 60, reason: 'customer took 1' },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
       Number(first.delivery.version),
     );
 
@@ -149,7 +149,7 @@ dbOnly('deliveries – subscription workflow', () => {
     const delivered = await recordDeliveryOutcome(
       tenantId,
       { customerId: userId, type: 'subscription', referenceType: 'subscription', referenceId: sub.id, deliveryDate: today, deliverySlot: 'morning', status: 'delivered' },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
     expect(await getBalance(userId)).toBe(120);
 
@@ -157,7 +157,7 @@ dbOnly('deliveries – subscription workflow', () => {
       tenantId,
       delivered.delivery.id,
       { reason: 'customer moved', restock: true },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
     expect(cancelled.reversed).toBe(true);
     expect(cancelled.delivery.status).toBe('skipped');
@@ -175,7 +175,7 @@ dbOnly('deliveries – reschedule, payment, missed, summary', () => {
     const first = await recordDeliveryOutcome(
       tenantId,
       { customerId: userId, type: 'subscription', referenceType: 'subscription', referenceId: sub.id, deliveryDate: today, deliverySlot: 'morning', status: 'pending' },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
     expect(first.delivery.status).toBe('pending');
 
@@ -183,7 +183,7 @@ dbOnly('deliveries – reschedule, payment, missed, summary', () => {
       tenantId,
       first.delivery.id,
       { newDeliveryDate: tomorrow, newDeliverySlot: 'evening', reason: 'customer away' },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
     expect(rescheduled.rescheduled).toBe(true);
     expect(rescheduled.delivery.status).toBe('pending');
@@ -199,7 +199,7 @@ dbOnly('deliveries – reschedule, payment, missed, summary', () => {
     const delivered = await recordDeliveryOutcome(
       tenantId,
       { customerId: userId, type: 'subscription', referenceType: 'subscription', referenceId: sub.id, deliveryDate: today, deliverySlot: 'morning', status: 'delivered' },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
     expect(await getBalance(userId)).toBe(120);
 
@@ -207,7 +207,7 @@ dbOnly('deliveries – reschedule, payment, missed, summary', () => {
       tenantId,
       delivered.delivery.id,
       { amount: 50, paymentMethod: 'cash', description: 'partial' },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
     expect(partial.paymentStatus).toBe('partially_paid');
     expect(partial.outstanding).toBe(70);
@@ -216,7 +216,7 @@ dbOnly('deliveries – reschedule, payment, missed, summary', () => {
       tenantId,
       delivered.delivery.id,
       { amount: 70, paymentMethod: 'upi', paymentRef: 'upi-123', description: 'balance' },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
     expect(full.paymentStatus).toBe('paid');
     expect(full.outstanding).toBe(0);
@@ -231,10 +231,10 @@ dbOnly('deliveries – reschedule, payment, missed, summary', () => {
     await recordDeliveryOutcome(
       tenantId,
       { customerId: userId, type: 'subscription', referenceType: 'subscription', referenceId: sub.id, deliveryDate: yesterday, deliverySlot: 'morning', status: 'pending' },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
-    const marked = await markMissedDeliveries(tenantId, yesterday);
+    const marked = await markMissedDeliveries(tenantId, yesterday, { id: adminId, tenantId, role: 'admin' });
     expect(marked.length).toBeGreaterThanOrEqual(1);
   });
 
@@ -247,15 +247,15 @@ dbOnly('deliveries – reschedule, payment, missed, summary', () => {
     await recordDeliveryOutcome(
       tenantId,
       { customerId: userId, type: 'subscription', referenceType: 'subscription', referenceId: sub.id, deliveryDate: today, deliverySlot: 'morning', status: 'delivered' },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
     await recordDeliveryOutcome(
       tenantId,
       { customerId: userId, type: 'subscription', referenceType: 'subscription', referenceId: sub.id, deliveryDate: yesterday, deliverySlot: 'morning', status: 'missed', reason: 'not attempted' },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
-    const summary = await getCustomerDeliverySummary(tenantId, { customerId: userId, fromDate: yesterday, toDate: today });
+    const summary = await getCustomerDeliverySummary(tenantId, { customerId: userId, fromDate: yesterday, toDate: today }, { id: adminId, tenantId, role: 'admin' });
     expect(summary.deliveredCount).toBe(1);
     expect(summary.missedCount).toBe(1);
     expect(summary.totalCharges).toBe(120);
@@ -292,7 +292,7 @@ dbOnly('deliveries – per-item outcomes and ledger consistency', () => {
           },
         ],
       },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     expect(result.delivery.status).toBe('partial');
@@ -336,7 +336,7 @@ dbOnly('deliveries – per-item outcomes and ledger consistency', () => {
           },
         ],
       },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     expect(result.delivery.status).toBe('failed');
@@ -376,7 +376,7 @@ dbOnly('deliveries – per-item outcomes and ledger consistency', () => {
           },
         ],
       },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     expect(result.delivery.status).toBe('skipped');
@@ -395,14 +395,14 @@ dbOnly('deliveries – per-item outcomes and ledger consistency', () => {
     const first = await recordDeliveryOutcome(
       tenantId,
       { customerId: userId, type: 'subscription', referenceType: 'subscription', referenceId: sub.id, deliveryDate: today, deliverySlot: 'morning', status: 'delivered', idempotencyKey: key },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
     expect(await getBalance(userId)).toBe(120);
 
     const second = await recordDeliveryOutcome(
       tenantId,
       { customerId: userId, type: 'subscription', referenceType: 'subscription', referenceId: sub.id, deliveryDate: today, deliverySlot: 'morning', status: 'delivered', idempotencyKey: key },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
     expect(second.transactionId).toBeNull();
     expect(second.delivery.id).toBe(first.delivery.id);
@@ -417,7 +417,7 @@ dbOnly('deliveries – per-item outcomes and ledger consistency', () => {
     const first = await recordDeliveryOutcome(
       tenantId,
       { customerId: userId, type: 'subscription', referenceType: 'subscription', referenceId: sub.id, deliveryDate: today, deliverySlot: 'morning', status: 'delivered' },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
     expect(await getBalance(userId)).toBe(120);
 
@@ -426,7 +426,7 @@ dbOnly('deliveries – per-item outcomes and ledger consistency', () => {
       tenantId,
       first.delivery.id,
       { status: 'partial', actualQuantity: 1, pricePerPacket: 60, reason: 'customer took 1' },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
       Number(found!.delivery.version),
     );
 
@@ -444,7 +444,7 @@ dbOnly('deliveries – per-item outcomes and ledger consistency', () => {
     const first = await recordDeliveryOutcome(
       tenantId,
       { customerId: userId, type: 'subscription', referenceType: 'subscription', referenceId: sub.id, deliveryDate: today, deliverySlot: 'morning', status: 'delivered' },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     const found = await findDeliveryWithItems(tenantId, first.delivery.id);
@@ -453,7 +453,7 @@ dbOnly('deliveries – per-item outcomes and ledger consistency', () => {
       tenantId,
       first.delivery.id,
       { status: 'partial', actualQuantity: 1, pricePerPacket: 60, reason: 'first correction' },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
       Number(found!.delivery.version),
     );
 
@@ -464,7 +464,7 @@ dbOnly('deliveries – per-item outcomes and ledger consistency', () => {
         tenantId,
         first.delivery.id,
         { status: 'partial', actualQuantity: 1, pricePerPacket: 60, reason: 'stale' },
-        adminId,
+        { id: adminId, tenantId, role: 'admin' },
         Number(found!.delivery.version),
       );
     } catch (err) {
@@ -484,21 +484,21 @@ dbOnly('deliveries – per-item outcomes and ledger consistency', () => {
     await recordDeliveryOutcome(
       tenantId,
       { customerId: userId, type: 'subscription', referenceType: 'subscription', referenceId: sub.id, deliveryDate: yesterday, deliverySlot: 'morning', status: 'pending' },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
     await recordDeliveryOutcome(
       tenantId,
       { customerId: userId, type: 'subscription', referenceType: 'subscription', referenceId: sub.id, deliveryDate: today, deliverySlot: 'morning', status: 'pending' },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     // Bulk confirm only yesterday (days=1 covers yesterday only since cursorEnd = today-1)
-    const result = await confirmUnconfirmedDeliveries(tenantId, { days: 1 }, adminId);
+    const result = await confirmUnconfirmedDeliveries(tenantId, { days: 1 }, { id: adminId, tenantId, role: 'admin' });
     expect(result.confirmed).toBeGreaterThanOrEqual(1);
     expect(await getBalance(userId)).toBe(120);
 
     // Re-run: no new charges (idempotent via existing delivery records)
-    const result2 = await confirmUnconfirmedDeliveries(tenantId, { days: 1 }, adminId);
+    const result2 = await confirmUnconfirmedDeliveries(tenantId, { days: 1 }, { id: adminId, tenantId, role: 'admin' });
     expect(result2.failed).toBe(0);
     expect(await getBalance(userId)).toBe(120);
   });

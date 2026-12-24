@@ -64,7 +64,7 @@ dbOnly('manifests – generation', () => {
       tenantId,
       userId,
       { productId: product.id, variantId, quantityPerDelivery: 1, deliverySlot: 'morning', startDate: today, areaId: area.id } as never,
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     // Generate manifests for today morning
@@ -122,7 +122,7 @@ dbOnly('manifests – generation', () => {
       tenantId,
       userId,
       { productId: product.id, variantId, quantityPerDelivery: 1, deliverySlot: 'morning' } as never,
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     const today = toDateOnlyString(istToday());
@@ -219,7 +219,7 @@ dbOnly('manifests – generation', () => {
       tenantId,
       custM.user.id as string,
       { productId: product.id, variantId, quantityPerDelivery: 1, deliverySlot: 'morning' } as never,
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     // Evening customer
@@ -234,7 +234,7 @@ dbOnly('manifests – generation', () => {
       tenantId,
       custE.user.id as string,
       { productId: product.id, variantId, quantityPerDelivery: 1, deliverySlot: 'evening' } as never,
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     const today = toDateOnlyString(istToday());

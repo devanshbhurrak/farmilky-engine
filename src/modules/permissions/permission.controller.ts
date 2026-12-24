@@ -39,14 +39,14 @@ export const updateRoleController = async (c: Context) => {
   const user = c.get('user') as AuthUser;
   const params = c.get('params') as RoleParam;
   const body = c.get('body') as UpdateRoleInput;
-  const role = await updateRole(user.tenantId, params.role, body.permissions, user.id);
+  const role = await updateRole(user.tenantId, params.role, body.permissions, user);
   return ok(c, { role });
 };
 
 export const resetRoleController = async (c: Context) => {
   const user = c.get('user') as AuthUser;
   const params = c.get('params') as RoleParam;
-  const role = await resetRole(user.tenantId, params.role);
+  const role = await resetRole(user.tenantId, params.role, user);
   return ok(c, { role });
 };
 

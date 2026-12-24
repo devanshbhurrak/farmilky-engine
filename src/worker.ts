@@ -7,6 +7,7 @@ import { configureStorage } from './shared/storage/types.js';
 import { createR2BindingStorage } from './shared/storage/r2Binding.js';
 import type { R2BucketLike } from './shared/storage/r2Binding.js';
 import { runJobNow, type CronJobName } from './shared/jobs/dispatch.js';
+import { backfillRolePermissions } from './modules/permissions/permission.service.js';
 import { configureRemoteBroadcast, sseManager } from './shared/realtime/sseManager.js';
 import type { DurableObjectNamespaceLike } from './shared/types/index.js';
 import { logger } from './shared/utils/logger.js';
@@ -49,6 +50,24 @@ const CRON_SCHEDULE: Record<string, CronJobName | undefined> = {
 
 let app: ReturnType<typeof createApp> | undefined;
 let initialized = false;
+let permissionBackfill: Promise<void> | undefined;
+
+async function ensureRolePermissionsBackfilled(): Promise<void> {
+  if (!permissionBackfill) {
+    permissionBackfill = (async () => {
+      try {
+        const summary = await backfillRolePermissions();
+        if (summary.tenantsUpdated > 0) {
+          logger.info({ ...summary }, 'Backfilled role permission defaults');
+        }
+      } catch (err) {
+        permissionBackfill = undefined;
+        throw err;
+      }
+    })();
+  }
+  await permissionBackfill;
+}
 
 function prepare(env: Env): void {
   configureEnv(env, { runtime: 'workers' });
@@ -142,6 +161,7 @@ export default {
 
     try {
       return await workerScope.run({ db: reqDb, pool }, async () => {
+        await ensureRolePermissionsBackfilled();
         const url = new URL(request.url);
 
         if (url.pathname.startsWith('/api/sse/')) {
@@ -204,6 +224,7 @@ export default {
     const { db: reqDb, pool, cleanup } = createScopedWorkersDb(connStr);
     try {
       await workerScope.run({ db: reqDb, pool }, async () => {
+        await ensureRolePermissionsBackfilled();
         await runJobNow(job);
         logger.info({ job, cron: controller.cron }, 'Cron job completed');
       });

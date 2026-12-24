@@ -1,7 +1,8 @@
+import { assertOperationalActor, assertCorrectionOrConflict, assertDeliveryAssignment, assertAssignedArea, deliveryAssignmentCondition, DELIVERY_CAPABILITIES } from './delivery.authorization.js';
 import { db } from '../../shared/db/client.js';
 import { withTransaction } from '../../shared/db/transaction.js';
 import { AppError } from '../../shared/middleware/errorHandler.js';
-import type { DBOrTx, DrizzleTx } from '../../shared/types/index.js';
+import type { AuthUser, DBOrTx, DrizzleTx } from '../../shared/types/index.js';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
@@ -37,6 +38,8 @@ import {
   findActiveCreditTransactionsForDelivery,
   markMissedDeliveries as markMissedDeliveriesRepo,
   aggregateCustomerDeliveries,
+  listDeliveries as listDeliveriesRepo,
+  type DeliveryListFilters,
   type DeliveryStatus,
   type DeliveryType,
   type DeliveryPaymentMode,
@@ -52,11 +55,13 @@ import {
 } from '../orders/order.repository.js';
 import {
   findSubscriptionById,
+  findDeliveryBySubscriptionAndDate,
   updateSubscriptionRow,
   listSubscriptionSlots,
   type SubscriptionRow,
 } from '../subscriptions/subscription.repository.js';
 import { deliveries, transactions, users } from '../../shared/db/schema/index.js';
+import { PERMISSIONS } from '../../shared/constants/permissions.js';
 
 type Subscription = SubscriptionRow;
 
@@ -215,10 +220,14 @@ export async function recordDeliveryOutcome(
       paymentRef?: string | null;
     } | null;
   },
-  actorId: string,
+  actor: AuthUser,
   tx?: DrizzleTx,
 ): Promise<DeliveryOutcomeResult> {
   const run = async (t: DrizzleTx): Promise<DeliveryOutcomeResult> => {
+    const capability = input.type === 'instant' ? DELIVERY_CAPABILITIES.instant : DELIVERY_CAPABILITIES.fulfill;
+    await assertOperationalActor(tenantId, actor, capability, t);
+    const actorId = actor.id;
+    if (input.referenceType && input.referenceType !== input.type) throw new AppError('Invalid delivery reference type', 422);
     // ---- customer ----
     const customerRows = await t
       .select({ id: users.id, role: users.role, isActive: users.isActive })
@@ -233,20 +242,44 @@ export async function recordDeliveryOutcome(
     const chargeable = CHARGEABLE[input.status];
     const scheduledQty = num(input.scheduledQuantity ?? 0);
 
-    // ---- idempotency ----
-    if (input.idempotencyKey) {
-      const existing = await findDeliveryByIdempotencyKey(tenantId, input.idempotencyKey, t);
-      if (existing) {
-        const found = await findDeliveryWithItems(tenantId, existing.id, t);
-        return { delivery: found!.delivery, items: found!.items, transactionId: null, ledgerChanged: false };
-      }
-    }
-
     // ---- serialize concurrent outcomes for the same reference ----
     // Prevents two simultaneous submissions from both seeing "no existing
     // delivery" and creating duplicate charges/records.
     if (input.referenceId && (input.type === 'subscription' || input.type === 'order')) {
       await lockReferenceRow(tenantId, input.type, input.referenceId, t);
+    }
+
+    let scopeSlot = input.deliverySlot ?? null;
+    if (input.type === 'subscription' && input.referenceId && !scopeSlot) {
+      const subscription = await findSubscriptionById(tenantId, input.referenceId, t);
+      if (subscription) {
+        const configs = await loadSlotConfig(tenantId, subscription, t);
+        if (configs.length === 1) scopeSlot = configs[0].slot;
+      }
+    }
+    if (input.type === 'order' && input.referenceId) {
+      const order = await findOrderById(tenantId, input.referenceId, t);
+      if (order) {
+        if (actor.role !== 'admin' && input.deliverySlot && order.deliverySlot && input.deliverySlot !== order.deliverySlot) {
+          throw new AppError('Order delivery slot does not match the assignment', 403);
+        }
+        scopeSlot = input.deliverySlot ?? order.deliverySlot;
+      }
+    }
+    await assertDeliveryAssignment(tenantId, actor, { ...input, deliverySlot: scopeSlot }, t, true);
+    // ---- idempotency ----
+    if (input.idempotencyKey) {
+      const existing = await findDeliveryByIdempotencyKey(tenantId, input.idempotencyKey, t);
+      if (existing) {
+        await assertDeliveryAssignment(tenantId, actor, existing, t, true);
+        if (existing.customerId !== input.customerId || existing.type !== input.type ||
+            existing.referenceId !== (input.referenceId ?? null) || existing.deliveryDate !== input.deliveryDate ||
+            existing.deliverySlot !== (input.deliverySlot ?? null)) {
+          throw new AppError('Delivery replay does not match requested resource', 409);
+        }
+        const found = await findDeliveryWithItems(tenantId, existing.id, t);
+        return { delivery: found!.delivery, items: found!.items, transactionId: null, ledgerChanged: false };
+      }
     }
 
     // ---- resolve subscription / order context ----
@@ -280,7 +313,10 @@ export async function recordDeliveryOutcome(
       if (!order) throw new AppError('Order not found', 404);
       if (order.userId !== input.customerId) throw new AppError('Order does not belong to this customer', 403);
       orderId = order.id;
-      if (chargeable && order.orderStatus === 'delivered') throw new AppError('Order is already delivered', 409);
+      if (order.orderStatus === 'delivered') {
+        if (chargeable) throw new AppError('Delivery outcome already recorded', 409, 'DELIVERY_ALREADY_COMPLETED');
+        await assertCorrectionOrConflict(tenantId, actor, t);
+      }
       if (order.orderStatus === 'cancelled') throw new AppError('Order is cancelled', 409);
     }
 
@@ -297,6 +333,16 @@ export async function recordDeliveryOutcome(
         )
       : null;
 
+    if (existing) {
+      await assertDeliveryAssignment(tenantId, actor, existing, t, true);
+      if (existing.status !== 'pending') {
+        await assertCorrectionOrConflict(tenantId, actor, t);
+      }
+    }
+    if (input.type === 'subscription' && input.referenceId && scopeSlot) {
+      const legacy = await findDeliveryBySubscriptionAndDate(tenantId, input.referenceId, input.deliveryDate, scopeSlot, t);
+      if (legacy) await assertCorrectionOrConflict(tenantId, actor, t);
+    }
     // ---- items & price ----
     let rows: Array<{
       productId: string;
@@ -718,13 +764,23 @@ export async function correctDelivery(
     reason?: string | null;
     notes?: string | null;
   },
-  actorId: string,
+  actor: AuthUser,
   expectedVersion: number,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DrizzleTx) => {
+    await assertOperationalActor(tenantId, actor, DELIVERY_CAPABILITIES.correct, t);
+    const actorId = actor.id;
+    const initial = await findDeliveryById(tenantId, deliveryId, t);
+    if (!initial) throw new AppError('Delivery not found', 404);
+    if (initial.referenceId && (initial.type === 'subscription' || initial.type === 'order')) {
+      await lockReferenceRow(tenantId, initial.type, initial.referenceId, t);
+    }
+    await t.select({ id: deliveries.id }).from(deliveries)
+      .where(and(eq(deliveries.tenantId, tenantId), eq(deliveries.id, deliveryId))).for('update');
     const existing = await findDeliveryById(tenantId, deliveryId, t);
     if (!existing) throw new AppError('Delivery not found', 404);
+    await assertDeliveryAssignment(tenantId, actor, existing, t, true);
     if (num(existing.version) !== expectedVersion) {
       throw new AppError('Delivery record version mismatch — concurrent modification', 409);
     }
@@ -809,18 +865,31 @@ export async function rescheduleDelivery(
     reason: string;
     idempotencyKey?: string | null;
   },
-  actorId: string,
+  actor: AuthUser,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DrizzleTx) => {
+    await assertOperationalActor(tenantId, actor, DELIVERY_CAPABILITIES.reschedule, t);
+    const actorId = actor.id;
+    const initial = await findDeliveryById(tenantId, deliveryId, t);
+    if (!initial) throw new AppError('Delivery not found', 404);
+    if (initial.referenceId && (initial.type === 'subscription' || initial.type === 'order')) {
+      await lockReferenceRow(tenantId, initial.type, initial.referenceId, t);
+    }
+    await t.select({ id: deliveries.id }).from(deliveries)
+      .where(and(eq(deliveries.tenantId, tenantId), eq(deliveries.id, deliveryId))).for('update');
     const existing = await findDeliveryById(tenantId, deliveryId, t);
     if (!existing) throw new AppError('Delivery not found', 404);
+    await assertDeliveryAssignment(tenantId, actor, existing, t, true);
     if (CHARGEABLE[existing.status as DeliveryStatus]) {
       throw new AppError('Cannot reschedule an already delivered/chargeable delivery', 409);
     }
+    await assertDeliveryAssignment(tenantId, actor, { ...existing, deliveryDate: input.newDeliveryDate, deliverySlot: input.newDeliverySlot ?? null }, t, true);
     if (input.idempotencyKey) {
       const dup = await findDeliveryByIdempotencyKey(tenantId, input.idempotencyKey, t);
       if (dup) {
+        await assertDeliveryAssignment(tenantId, actor, dup, t);
+        if (dup.rescheduledFromId !== deliveryId) throw new AppError('Delivery replay does not match requested resource', 409);
         const f = await findDeliveryWithItems(tenantId, dup.id, t);
         return { delivery: f!.delivery, items: f!.items, rescheduled: false };
       }
@@ -861,12 +930,22 @@ export async function cancelDelivery(
   tenantId: string,
   deliveryId: string,
   input: { reason: string; restock?: boolean },
-  actorId: string,
+  actor: AuthUser,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DrizzleTx) => {
+    await assertOperationalActor(tenantId, actor, DELIVERY_CAPABILITIES.cancel, t);
+    const actorId = actor.id;
+    const initial = await findDeliveryById(tenantId, deliveryId, t);
+    if (!initial) throw new AppError('Delivery not found', 404);
+    if (initial.referenceId && (initial.type === 'subscription' || initial.type === 'order')) {
+      await lockReferenceRow(tenantId, initial.type, initial.referenceId, t);
+    }
+    await t.select({ id: deliveries.id }).from(deliveries)
+      .where(and(eq(deliveries.tenantId, tenantId), eq(deliveries.id, deliveryId))).for('update');
     const existing = await findDeliveryById(tenantId, deliveryId, t);
     if (!existing) throw new AppError('Delivery not found', 404);
+    await assertDeliveryAssignment(tenantId, actor, existing, t, true);
     const chargeable = CHARGEABLE[existing.status as DeliveryStatus];
     if (chargeable) {
       const linked = await findActiveTransactionByRef(tenantId, 'delivery', deliveryId, t, 'debit');
@@ -927,12 +1006,15 @@ export async function recordPaymentAgainstDelivery(
     description?: string | null;
     notes?: string | null;
   },
-  actorId: string,
+  actor: AuthUser,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DrizzleTx) => {
+    await assertOperationalActor(tenantId, actor, PERMISSIONS.COLLECTION_RECORD, t);
+    const actorId = actor.id;
     const delivery = await findDeliveryById(tenantId, deliveryId, t);
     if (!delivery) throw new AppError('Delivery not found', 404);
+    await assertDeliveryAssignment(tenantId, actor, delivery, t, true);
     const amount = round2(num(input.amount));
     if (!(amount > 0)) throw new AppError('Payment amount must be positive', 400);
 
@@ -993,19 +1075,52 @@ export async function recordPaymentAgainstDelivery(
 }
 
 /** Mark pending deliveries on/before `cutoff` as `missed` (end-of-day). */
-export async function markMissedDeliveries(tenantId: string, cutoff: string, tx?: DrizzleTx) {
-  return markMissedDeliveriesRepo(tenantId, cutoff, tx);
+export async function markMissedDeliveries(tenantId: string, cutoff: string, actor: AuthUser, tx?: DrizzleTx) {
+  const run = async (t: DrizzleTx) => {
+    await assertOperationalActor(tenantId, actor, DELIVERY_CAPABILITIES.fulfill, t);
+    if (actor.role !== 'admin') throw new AppError('Forbidden', 403);
+    return markMissedDeliveriesRepo(tenantId, cutoff, t);
+  };
+  return tx ? run(tx) : withTransaction(run);
+}
+
+const deliveryScope = (tenantId: string, actor: AuthUser) =>
+  actor.role === 'admin' ? undefined : deliveryAssignmentCondition(tenantId, actor, {
+    customerId: deliveries.customerId, type: deliveries.type, referenceId: deliveries.referenceId,
+    deliveryDate: deliveries.deliveryDate, deliverySlot: deliveries.deliverySlot,
+  });
+
+export async function listOperationalDeliveries(
+  tenantId: string, actor: AuthUser, filters: DeliveryListFilters,
+  pagination: { limit: number; offset: number; sortBy?: string; sortOrder?: 'asc' | 'desc' },
+) {
+  return withTransaction(async (t) => {
+    await assertOperationalActor(tenantId, actor, DELIVERY_CAPABILITIES.view, t);
+    return listDeliveriesRepo(tenantId, filters, pagination, t, deliveryScope(tenantId, actor));
+  });
+}
+
+export async function getOperationalDelivery(tenantId: string, id: string, actor: AuthUser) {
+  return withTransaction(async (t) => {
+    await assertOperationalActor(tenantId, actor, DELIVERY_CAPABILITIES.view, t);
+    const detail = await findDeliveryWithItems(tenantId, id, t);
+    if (!detail) throw new AppError('Delivery not found', 404);
+    await assertDeliveryAssignment(tenantId, actor, detail.delivery, t);
+    return detail;
+  });
 }
 
 /** Delivery summary for a customer over a date range. */
 export async function getCustomerDeliverySummary(
   tenantId: string,
   input: { customerId: string; fromDate?: string | null; toDate?: string | null },
+  actor: AuthUser,
   dbOrTx: DBOrTx = db,
 ) {
+  await assertOperationalActor(tenantId, actor, DELIVERY_CAPABILITIES.view, dbOrTx);
   const to = input.toDate ?? toDateOnlyString(istToday());
   const from = input.fromDate ?? '0001-01-01';
-  return aggregateCustomerDeliveries(tenantId, input.customerId, from, to, dbOrTx);
+  return aggregateCustomerDeliveries(tenantId, input.customerId, from, to, dbOrTx, deliveryScope(tenantId, actor));
 }
 
 // ---- stock helpers ----
@@ -1163,10 +1278,13 @@ function scheduledQtyFor(
 export async function confirmUnconfirmedDeliveries(
   tenantId: string,
   input: { days?: number; slot?: 'morning' | 'evening' },
-  actorId: string,
+  actor: AuthUser,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DrizzleTx) => {
+    await assertOperationalActor(tenantId, actor, DELIVERY_CAPABILITIES.confirm, t);
+    await assertOperationalActor(tenantId, actor, DELIVERY_CAPABILITIES.fulfill, t);
+    const actorId = actor.id;
     const today = toDateOnlyString(istToday());
     const days = Math.max(1, input.days ?? 7);
     // Unconfirmed deliveries to confirm are past deliveries up to yesterday
@@ -1181,7 +1299,7 @@ export async function confirmUnconfirmedDeliveries(
       sql`${deliveries.deliveryDate} <= ${cursorEnd}`,
     ];
     if (input.slot) conditions.push(eq(deliveries.deliverySlot, input.slot));
-    const where = and(...conditions);
+    const where = and(...conditions, deliveryScope(tenantId, actor));
     const list = await t.select().from(deliveries).where(where);
 
     let confirmed = 0;
@@ -1202,7 +1320,7 @@ export async function confirmUnconfirmedDeliveries(
             status: 'delivered',
             reason: `Bulk confirmed on ${today} via ${actorId}`,
           },
-          actorId,
+          actor,
           t,
         );
         confirmed++;
@@ -1221,8 +1339,10 @@ export async function confirmUnconfirmedDeliveries(
 export async function listUnconfirmedDeliveries(
   tenantId: string,
   input: { days?: number; slot?: 'morning' | 'evening' },
+  actor: AuthUser,
   dbOrTx: DBOrTx = db,
 ) {
+  await assertOperationalActor(tenantId, actor, DELIVERY_CAPABILITIES.view, dbOrTx);
   const conditions = [
     eq(deliveries.tenantId, tenantId),
     eq(deliveries.type, 'subscription'),
@@ -1230,7 +1350,7 @@ export async function listUnconfirmedDeliveries(
     sql`${deliveries.deliveryDate} <= ${toDateOnlyString(istToday())}`,
   ];
   if (input.slot) conditions.push(eq(deliveries.deliverySlot, input.slot));
-  const where = and(...conditions);
+  const where = and(...conditions, deliveryScope(tenantId, actor));
   const results = await dbOrTx.select().from(deliveries).where(where);
   return results;
 }
@@ -1283,12 +1403,24 @@ export async function recordInstantDelivery(
       paymentRef?: string | null;
     } | null;
   },
-  actorId: string,
+  actor: AuthUser,
 ): Promise<DeliveryOutcomeResult & { customerId: string }> {
   return withTransaction(async (tx) => {
+    await assertOperationalActor(tenantId, actor, DELIVERY_CAPABILITIES.instant, tx);
+    const actorId = actor.id;
+    let newCustomerAreaId: string | null = null;
+    if (input.customerId) {
+      await assertDeliveryAssignment(tenantId, actor, { ...input, customerId: input.customerId, type: 'instant' }, tx, true);
+    } else if (input.newCustomer) {
+      newCustomerAreaId = await assertAssignedArea(tenantId, actor, input.newCustomer.assignedAreaId, tx);
+    }
     if (input.idempotencyKey) {
       const existingDelivery = await findDeliveryByIdempotencyKey(tenantId, input.idempotencyKey, tx);
       if (existingDelivery) {
+        await assertDeliveryAssignment(tenantId, actor, existingDelivery, tx);
+        if (existingDelivery.type !== 'instant' || (input.customerId && existingDelivery.customerId !== input.customerId)) {
+          throw new AppError('Delivery replay does not match requested resource', 409);
+        }
         return {
           delivery: existingDelivery,
           items: [],
@@ -1329,7 +1461,7 @@ export async function recordInstantDelivery(
           passwordHash,
           role: 'customer',
           isActive: true,
-          assignedAreaId: nc.assignedAreaId ?? null,
+          assignedAreaId: newCustomerAreaId,
           createdById: actorId,
         })
         .returning({ id: users.id });
@@ -1368,7 +1500,7 @@ export async function recordInstantDelivery(
         idempotencyKey: input.idempotencyKey ?? null,
         paymentReceived: input.paymentReceived ?? null,
       },
-      actorId,
+      actor,
       tx,
     );
 

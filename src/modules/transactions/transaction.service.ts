@@ -2,6 +2,7 @@ import { and, eq, sql } from 'drizzle-orm';
 import { withTransaction, type DrizzleTx } from '../../shared/db/transaction.js';
 import { generateTxnNumber } from '../../shared/utils/txnNumber.js';
 import { AppError } from '../../shared/middleware/errorHandler.js';
+import { invalidateAdminDashboardCache } from '../admin/admin.service.js';
 import { suppliers, users } from '../../shared/db/schema/index.js';
 import {
   findActiveTransactionByRef,
@@ -112,7 +113,9 @@ export class TransactionService {
       return txn;
     };
     if (tx) return run(tx);
-    return withTransaction(run);
+    const txn = await withTransaction(run);
+    await invalidateAdminDashboardCache(params.tenantId);
+    return txn;
   }
 
   async voidTransaction(txnId: string, tenantId: string, reason: string, adminId: string, tx?: DrizzleTx) {
@@ -166,7 +169,9 @@ export class TransactionService {
       return reversal;
     };
     if (tx) return run(tx);
-    return withTransaction(run);
+    const reversal = await withTransaction(run);
+    await invalidateAdminDashboardCache(tenantId);
+    return reversal;
   }
 
   async editTransaction(

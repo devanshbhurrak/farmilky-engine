@@ -4,7 +4,9 @@ import { getCache } from '../../shared/cache/index.js';
 import { AppError } from '../../shared/middleware/errorHandler.js';
 import { sseManager } from '../../shared/realtime/sseManager.js';
 import { logger } from '../../shared/utils/logger.js';
-import type { DBOrTx, DrizzleTx } from '../../shared/types/index.js';
+import type { AuthUser, DBOrTx, DrizzleTx } from '../../shared/types/index.js';
+import { PERMISSIONS } from '../../shared/constants/permissions.js';
+import { assertOperationalActor, DELIVERY_CAPABILITIES } from '../deliveries/delivery.authorization.js';
 import { addDays, istToday, normalizeDate, round2, toDateOnlyString } from '../../shared/utils/dateUtils.js';
 import { listPendingForDateSlot, recordDeliveryOutcome as recordOrderOutcome } from '../orders/order.service.js';
 import { getHolidayDateSet } from '../holidays/holiday.service.js';
@@ -294,12 +296,14 @@ export async function updateManifestEntry(
   tenantId: string,
   entryId: string,
   data: UpdateEntryInput,
-  actor: { id: string; role: string } | string,
+  actor: AuthUser,
   tx?: DrizzleTx,
 ) {
-  const actorId = typeof actor === 'string' ? actor : actor.id;
-  const actorRole = typeof actor === 'string' ? 'admin' : actor.role;
+  const actorId = actor.id;
+  const actorRole = actor.role;
   const run = async (t: DrizzleTx) => {
+    await assertOperationalActor(tenantId, actor, PERMISSIONS.MANIFEST_UPDATE, t);
+    await assertOperationalActor(tenantId, actor, DELIVERY_CAPABILITIES.fulfill, t);
     const found = await findEntryWithManifest(entryId, tenantId, t);
     if (!found) throw new AppError('Manifest entry not found', 404);
     const { entry, manifest } = found;
@@ -347,7 +351,7 @@ export async function updateManifestEntry(
           ...(reason ? { reason } : {}),
           ...(data.notes ? { notes: data.notes } : {}),
         },
-        actorId,
+        { id: actorId, role: actorRole, tenantId },
         t,
       );
     } else {
@@ -363,7 +367,7 @@ export async function updateManifestEntry(
           attemptDate: manifest.manifestDate,
           effectiveDate: manifest.manifestDate,
         },
-        actorId,
+        { id: actorId, role: actorRole, tenantId },
         t,
       );
     }

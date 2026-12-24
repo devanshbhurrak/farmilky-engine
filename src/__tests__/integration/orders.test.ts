@@ -48,7 +48,7 @@ const stockOf = async () => {
     expect(order.totalAmount).toBeTruthy();
     expect(await stockOf()).toBe(2);
 
-    await cancelOrder(tenantId, order.id, userId, false, 'changed mind');
+    await cancelOrder(tenantId, order.id, { id: userId, tenantId, role: 'customer' }, 'changed mind');
     expect(await stockOf()).toBe(5);
 
     await addItem(tenantId, userId, { productId: product.id, variantId, quantity: 6 });

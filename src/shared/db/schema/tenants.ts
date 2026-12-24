@@ -11,6 +11,8 @@ export interface TenantSettings {
   whatsappEvents?: Record<string, boolean>;
   /** Optional per-event Meta template name overrides. */
   whatsappTemplates?: Record<string, string>;
+  /** Version of system role-permission defaults already migrated for this tenant. */
+  permissionBackfillVersion?: number;
 }
 
 export const DEFAULT_TENANT_SETTINGS: Required<

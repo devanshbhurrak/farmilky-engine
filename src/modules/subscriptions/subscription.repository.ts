@@ -385,16 +385,18 @@ export async function listDeliveriesBySubscription(
   tenantId: string,
   subscriptionId: string,
   dbOrTx: DBOrTx = db,
+  filters?: { startDate?: string; endDate?: string },
 ) {
+  const conds = [
+    eq(subscriptionDeliveries.tenantId, tenantId),
+    eq(subscriptionDeliveries.subscriptionId, subscriptionId),
+  ];
+  if (filters?.startDate) conds.push(gte(subscriptionDeliveries.deliveryDate, filters.startDate));
+  if (filters?.endDate) conds.push(lte(subscriptionDeliveries.deliveryDate, filters.endDate));
   return (dbOrTx as typeof db)
     .select()
     .from(subscriptionDeliveries)
-    .where(
-      and(
-        eq(subscriptionDeliveries.tenantId, tenantId),
-        eq(subscriptionDeliveries.subscriptionId, subscriptionId),
-      ),
-    )
+    .where(and(...conds))
     .orderBy(desc(subscriptionDeliveries.deliveryDate));
 }
 

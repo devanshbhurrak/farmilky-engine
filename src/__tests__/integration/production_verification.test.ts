@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { tenantSlug } from './helpers.js';
+import { dbOnly, tenantSlug } from './helpers.js';
 import { toDateOnlyString, istToday } from '../../shared/utils/dateUtils.js';
 
-describe('Comprehensive Production Settlement, Concurrency & Invoicing Suite', () => {
+dbOnly('Comprehensive Production Settlement, Concurrency & Invoicing Suite', () => {
   it('Req 1 & 2: Partial payments, multiple payments per delivery, one payment across multiple deliveries, excess advance credit, and no leakage', async () => {
     const { TenantService } = await import('../../modules/tenants/tenant.service.js');
     const { AuthService } = await import('../../modules/users/user.service.js');
@@ -55,7 +55,7 @@ describe('Comprehensive Production Settlement, Concurrency & Invoicing Suite', (
         startDate: today,
         pricePerPacket: 100,
       } as never,
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     // 1. Delivery 1 (₹100) created with partial on-the-spot payment of ₹40
@@ -71,7 +71,7 @@ describe('Comprehensive Production Settlement, Concurrency & Invoicing Suite', (
         status: 'delivered',
         paymentReceived: { amount: 40, paymentMethod: 'cash' },
       },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     expect(del1.delivery.paymentStatus).toBe('partially_paid');
@@ -85,7 +85,7 @@ describe('Comprehensive Production Settlement, Concurrency & Invoicing Suite', (
       tenantId,
       del1.delivery.id,
       { amount: 60, paymentMethod: 'upi' },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
     expect(secondPay.paymentStatus).toBe('paid');
 
@@ -105,7 +105,7 @@ describe('Comprehensive Production Settlement, Concurrency & Invoicing Suite', (
         deliverySlot: 'morning',
         status: 'delivered',
       },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
     const d3 = await recordDeliveryOutcome(
       tenantId,
@@ -118,7 +118,7 @@ describe('Comprehensive Production Settlement, Concurrency & Invoicing Suite', (
         deliverySlot: 'morning',
         status: 'delivered',
       },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     // 4. One single payment (₹150) settling multiple deliveries via FIFO (D2 fully settled, D3 partially settled)
@@ -196,7 +196,7 @@ describe('Comprehensive Production Settlement, Concurrency & Invoicing Suite', (
         startDate: '2026-09-01',
         pricePerPacket: 500,
       } as never,
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     // September Delivery 1 (₹500)
@@ -211,7 +211,7 @@ describe('Comprehensive Production Settlement, Concurrency & Invoicing Suite', (
         deliverySlot: 'morning',
         status: 'delivered',
       },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     // Generate September Invoice
@@ -231,7 +231,7 @@ describe('Comprehensive Production Settlement, Concurrency & Invoicing Suite', (
         deliverySlot: 'morning',
         status: 'delivered',
       },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     // Generate October Invoice: previousBalance must carry forward September ₹500

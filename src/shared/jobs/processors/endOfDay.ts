@@ -10,6 +10,7 @@ import {
   updateEntry,
   updateManifestStatus,
 } from '../../../modules/manifests/manifest.repository.js';
+import { END_OF_DAY_FAILURE } from '../../../modules/deliveries/delivery.authorization.js';
 import { recordDeliveryOutcome as recordSubscriptionOutcome } from '../../../modules/subscriptions/subscription.service.js';
 import { recordDeliveryOutcome as recordOrderOutcome } from '../../../modules/orders/order.service.js';
 import { auditAndReconcileBalances } from '../../services/balanceAudit.js';
@@ -47,7 +48,7 @@ async function processEndOfDayTenant(tenantId: string): Promise<void> {
                     status: 'failed',
                     reason: 'not attempted',
                   },
-                  'system',
+                  { kind: END_OF_DAY_FAILURE, tenantId, manifestId: row.manifest.id, entryId: entry.id },
                   tx,
                 );
               } else if (entry.entryType === 'order' && entry.orderId) {
@@ -60,7 +61,7 @@ async function processEndOfDayTenant(tenantId: string): Promise<void> {
                     attemptDate: row.manifest.manifestDate,
                     effectiveDate: row.manifest.manifestDate,
                   },
-                  'system',
+                  { kind: END_OF_DAY_FAILURE, tenantId, manifestId: row.manifest.id, entryId: entry.id },
                   tx,
                 );
               }

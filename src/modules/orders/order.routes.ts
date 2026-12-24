@@ -1,3 +1,4 @@
+import { operationalReplay, DELIVERY_CAPABILITIES } from '../deliveries/delivery.authorization.js';
 import { Hono } from 'hono';
 import { createMiddleware } from 'hono/factory';
 import { adminOnly } from '../../shared/middleware/adminOnly.js';
@@ -58,8 +59,8 @@ orderRoutes.post(
   auth,
   tenant,
   adminOnly,
-  idempotency,
   validateBody(instantDeliverySchema),
+  operationalReplay(DELIVERY_CAPABILITIES.instant),
   instantDeliveryController,
 );
 orderRoutes.get(
@@ -101,9 +102,9 @@ orderRoutes.post(
   auth,
   tenant,
   deliveryOrAdmin,
-  idempotency,
   validateParams(orderIdParamSchema),
   validateBody(deliveryOutcomeSchema),
+  operationalReplay(DELIVERY_CAPABILITIES.fulfill),
   deliveryOutcomeController,
 );
 

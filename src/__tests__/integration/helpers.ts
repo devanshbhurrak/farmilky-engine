@@ -1,10 +1,12 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 
-// Integration tests require a real PostgreSQL database with migrations applied:
-//   DATABASE_URL=... JWT_ACCESS_SECRET=... JWT_REFRESH_SECRET=... npm test
-// They are skipped in environments without a database.
+// Integration tests write to PostgreSQL. Opt in explicitly with
+// RUN_DB_INTEGRATION_TESTS=true after confirming DATABASE_URL targets a test DB.
 const hasDb = Boolean(
-  process.env.DATABASE_URL && process.env.JWT_ACCESS_SECRET && process.env.JWT_REFRESH_SECRET,
+  process.env.RUN_DB_INTEGRATION_TESTS === 'true' &&
+    process.env.DATABASE_URL &&
+    process.env.JWT_ACCESS_SECRET &&
+    process.env.JWT_REFRESH_SECRET,
 );
 const describeDb = hasDb ? describe : describe.skip;
 

@@ -1,8 +1,8 @@
-import { describe, expect, it } from 'vitest';
-import { tenantSlug } from './helpers.js';
+import { expect, it } from 'vitest';
+import { dbOnly, tenantSlug } from './helpers.js';
 import { toDateOnlyString, istToday } from '../../shared/utils/dateUtils.js';
 
-describe('Final Production Readiness & Accounting Verification Suite', () => {
+dbOnly('Final Production Readiness & Accounting Verification Suite', () => {
   it('Area 1: Digital payment lifecycle (pending/reconciled, failed states, no phantom credit)', async () => {
     const { TenantService } = await import('../../modules/tenants/tenant.service.js');
     const { AuthService } = await import('../../modules/users/user.service.js');
@@ -143,7 +143,7 @@ describe('Final Production Readiness & Accounting Verification Suite', () => {
         startDate: today,
         pricePerPacket: 80,
       } as never,
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     // 1. Deliver with on-the-spot payment of ₹80
@@ -159,11 +159,11 @@ describe('Final Production Readiness & Accounting Verification Suite', () => {
         status: 'delivered',
         paymentReceived: { amount: 80, paymentMethod: 'cash' },
       },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     // 2. Cancel delivery: reverses charge, dissolves settlements
-    await cancelDelivery(tenantId, del.delivery.id, { reason: 'Defective bottle returned' }, adminId);
+    await cancelDelivery(tenantId, del.delivery.id, { reason: 'Defective bottle returned' }, { id: adminId, tenantId, role: 'admin' });
 
     // Settlement must be marked reversed
     const setts = await db
@@ -234,7 +234,7 @@ describe('Final Production Readiness & Accounting Verification Suite', () => {
         startDate: '2026-10-01',
         pricePerPacket: 300,
       } as never,
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     // Delivery of ₹300
@@ -249,7 +249,7 @@ describe('Final Production Readiness & Accounting Verification Suite', () => {
         deliverySlot: 'morning',
         status: 'delivered',
       },
-      adminId,
+      { id: adminId, tenantId, role: 'admin' },
     );
 
     // Generate Invoice for October (Net: ₹300)

@@ -220,8 +220,18 @@ export async function getSupplierPassbook(
 ) {
   const supplier = await findSupplierById(tenantId, supplierId, dbOrTx);
   if (!supplier) throw new AppError('Supplier not found', 404);
-  const { page, limit, offset } = parsePagination(query);
-  const { rows, total } = await findActiveByParty(tenantId, 'supplier', supplierId, {}, { limit, offset }, dbOrTx);
+  const { page, limit, offset } = parsePagination({
+    ...query,
+    limit: query.limit ?? (query.startDate && query.endDate ? '500' : undefined),
+  });
+  const { rows, total } = await findActiveByParty(
+    tenantId,
+    'supplier',
+    supplierId,
+    { startDate: query.startDate, endDate: query.endDate },
+    { limit, offset },
+    dbOrTx,
+  );
   return { rows, meta: buildMeta(total, page, limit) };
 }
 

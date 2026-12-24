@@ -11,6 +11,7 @@ import {
   lte,
   or,
   sql,
+  type SQL,
 } from 'drizzle-orm';
 import { db } from '../../shared/db/client.js';
 import type { DBOrTx } from '../../shared/types/index.js';
@@ -282,8 +283,10 @@ export async function listDeliveries(
   filters: DeliveryListFilters,
   pagination: { limit: number; offset: number; sortBy?: string; sortOrder?: 'asc' | 'desc' },
   dbOrTx: DBOrTx = db,
+  scope?: SQL,
 ) {
   const conditions = [eq(deliveries.tenantId, tenantId), ACTIVE];
+  if (scope) conditions.push(scope);
   if (filters.customerId) conditions.push(eq(deliveries.customerId, filters.customerId));
   if (filters.type) conditions.push(eq(deliveries.type, filters.type));
   if (filters.status) conditions.push(eq(deliveries.status, filters.status));
@@ -443,6 +446,7 @@ export async function aggregateCustomerDeliveries(
   fromDate: string,
   toDate: string,
   dbOrTx: DBOrTx = db,
+  scope?: SQL,
 ) {
   const rows = await tx(dbOrTx)
     .select({
@@ -457,6 +461,7 @@ export async function aggregateCustomerDeliveries(
         eq(deliveries.tenantId, tenantId),
         eq(deliveries.customerId, customerId),
         ACTIVE,
+        scope,
         gte(deliveries.deliveryDate, fromDate),
         lte(deliveries.deliveryDate, toDate),
       ),
