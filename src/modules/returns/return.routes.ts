@@ -1,3 +1,4 @@
+import { financialAdministrator } from '../payments/payment.authorization.js';
 import { Hono } from 'hono';
 import { adminOnly } from '../../shared/middleware/adminOnly.js';
 import { auth } from '../../shared/middleware/auth.js';
@@ -34,7 +35,7 @@ returnRoutes.put(
   '/admin/:id/status',
   auth,
   tenant,
-  adminOnly,
+  financialAdministrator,
   idempotency,
   validateParams(returnIdParamSchema),
   validateBody(updateReturnStatusSchema),

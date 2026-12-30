@@ -43,6 +43,7 @@ interface ScheduledControllerLike {
 //   23:00 IST daily  -> 17:30 UTC
 //   02:00 IST on 1st -> 20:30 UTC on the last day of the month
 const CRON_SCHEDULE: Record<string, CronJobName | undefined> = {
+  '*/15 * * * *': 'invoice-outbox',
   '30 23 * * *': 'daily-delivery',
   '30 17 * * *': 'end-of-day',
   '30 20 28-31 * *': 'monthly-invoice',

@@ -1,9 +1,10 @@
 import { and, eq, sql } from 'drizzle-orm';
-import { withTransaction, type DrizzleTx } from '../../shared/db/transaction.js';
+import { afterCommit, withTransaction, type DrizzleTx } from '../../shared/db/transaction.js';
 import { generateTxnNumber } from '../../shared/utils/txnNumber.js';
 import { AppError } from '../../shared/middleware/errorHandler.js';
 import { invalidateAdminDashboardCache } from '../admin/admin.service.js';
-import { suppliers, users } from '../../shared/db/schema/index.js';
+import { suppliers, transactions, users } from '../../shared/db/schema/index.js';
+import { enqueueInvoiceSync } from '../../shared/jobs/processors/invoiceOutbox.js';
 import {
   findActiveTransactionByRef,
   findItemsByTransactionId,
@@ -13,6 +14,13 @@ import {
   updateTransaction,
   type InsertTxnRow,
 } from './transaction.repository.js';
+
+export function scheduleInvoiceSync(tx: DrizzleTx, tenantId: string, customerId: string, date: string): void {
+  afterCommit(tx, JSON.stringify(['invoice', tenantId, customerId, date]), async () => {
+    const { syncInvoiceStatusAfterPayment } = await import('../invoices/invoice.service.js');
+    await syncInvoiceStatusAfterPayment(tenantId, customerId, date);
+  });
+}
 
 export function computeDelta(partyType: string, entryType: string, amount: number): number {
   // customer: debit = +amount (they owe more), credit = -amount (they owe less)
@@ -118,8 +126,10 @@ export class TransactionService {
     return txn;
   }
 
-  async voidTransaction(txnId: string, tenantId: string, reason: string, adminId: string, tx?: DrizzleTx) {
+  async voidTransaction(txnId: string, tenantId: string, reason: string, adminId: string, tx?: DrizzleTx, invoiceSync: 'default' | 'correction' = 'default') {
     const run = async (t: DrizzleTx) => {
+      await t.select({ id: transactions.id }).from(transactions)
+        .where(and(eq(transactions.tenantId, tenantId), eq(transactions.id, txnId))).for('update');
       const original = await findTransactionById(txnId, tenantId, t);
       if (!original) throw new AppError('Transaction not found', 404);
       if (original.status !== 'active') throw new AppError('Transaction already voided/deleted', 400);
@@ -160,11 +170,15 @@ export class TransactionService {
       const { settlementService } = await import('./settlement.service.js');
       await settlementService.reverseSettlementsForTxn(tenantId, txnId, reversal.id, reason, t);
 
-      if (original.partyType === 'customer' && original.partyId) {
-        void import('../invoices/invoice.service.js').then((mod) =>
-          (mod as { syncInvoiceStatusAfterPayment?: (a: string, b: string, c?: string) => unknown })
-            .syncInvoiceStatusAfterPayment?.(tenantId, original.partyId!, original.effectiveDate),
-        );
+      if (invoiceSync === 'default' && original.partyType === 'customer' && original.partyId) {
+        if (original.referenceType === 'delivery' && original.referenceId && original.entryType === 'debit') {
+          await enqueueInvoiceSync(t, {
+            kind: 'delivery_reversal', tenantId, customerId: original.partyId,
+            deliveryId: original.referenceId, originalDebitId: original.id, effectiveDate: original.effectiveDate,
+          });
+        } else {
+          scheduleInvoiceSync(t, tenantId, original.partyId, original.effectiveDate);
+        }
       }
       return reversal;
     };
@@ -272,10 +286,7 @@ export class TransactionService {
       await settlementService.reverseSettlementsForTxn(tenantId, txnId, reversal.id, reason, t);
 
       if (original.partyType === 'customer' && original.partyId) {
-        void import('../invoices/invoice.service.js').then((mod) =>
-          (mod as { syncInvoiceStatusAfterPayment?: (a: string, b: string, c?: string) => unknown })
-            .syncInvoiceStatusAfterPayment?.(tenantId, original.partyId!, original.effectiveDate),
-        );
+        scheduleInvoiceSync(t, tenantId, original.partyId, original.effectiveDate);
       }
       return reversal;
     };

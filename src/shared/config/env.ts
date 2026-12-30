@@ -67,6 +67,7 @@ function parseOrigins(): string[] {
 export const env = {
   get databaseUrl(): string { return read('DATABASE_URL')!; },
   get redisUrl(): string | undefined { return read('REDIS_URL'); },
+  get paymentOperationLockTimeoutMs(): number { return Number(read('PAYMENT_OPERATION_LOCK_TIMEOUT_MS') ?? 2000); },
   get jwtAccessSecret(): string { return read('JWT_ACCESS_SECRET')!; },
   get jwtRefreshSecret(): string { return read('JWT_REFRESH_SECRET')!; },
   get cronSecret(): string { return read('CRON_SECRET') ?? ''; },

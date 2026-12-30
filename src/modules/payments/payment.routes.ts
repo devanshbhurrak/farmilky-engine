@@ -1,5 +1,8 @@
+import { unkeyedCollectionReplay } from './payment.collectionOperation.js';
 import { Hono } from 'hono';
 import { createMiddleware } from 'hono/factory';
+import { financialAdministrator, assertPaymentCustomer } from './payment.authorization.js';
+import { requireCustomerPayment } from './payment.service.js';
 import { adminOnly } from '../../shared/middleware/adminOnly.js';
 import { auth } from '../../shared/middleware/auth.js';
 import { idempotency } from '../../shared/middleware/idempotency.js';
@@ -25,17 +28,19 @@ import {
   updatePaymentSchema,
 } from './payment.schema.js';
 
-export const paymentRoutes = new Hono<HonoEnv>();
-
-// Recording a payment is allowed for admins and delivery partners.
-const adminOrDeliveryPartner = createMiddleware<HonoEnv>(async (c, next) => {
-  const user = c.get('user');
-  if (!user) return c.json({ success: false, message: 'Unauthorized' }, 401);
-  if (user.role !== 'admin' && user.role !== 'delivery_partner') {
-    return c.json({ success: false, message: 'Forbidden' }, 403);
-  }
+const authorizeCustomer = createMiddleware<HonoEnv>(async (c, next) => {
+  const { userId } = c.get('body') as { userId: string };
+  await assertPaymentCustomer(c.get('user').tenantId, userId);
   await next();
 });
+
+const authorizePayment = createMiddleware<HonoEnv>(async (c, next) => {
+  const { id } = c.get('params') as { id: string };
+  await requireCustomerPayment(id, c.get('user').tenantId);
+  await next();
+});
+
+export const paymentRoutes = new Hono<HonoEnv>();
 
 paymentRoutes.get('/my-passbook', auth, tenant, validateQuery(passbookQuerySchema), myPassbookController);
 // Full month ledger (entries + totals) in a single request. Registered before
@@ -63,26 +68,28 @@ paymentRoutes.post(
   '/admin/record',
   auth,
   tenant,
-  adminOrDeliveryPartner,
-  idempotency,
+  financialAdministrator,
   validateBody(recordPaymentSchema),
+  authorizeCustomer,
+  unkeyedCollectionReplay,
   recordPaymentController,
 );
 paymentRoutes.put(
   '/admin/:id',
   auth,
   tenant,
-  adminOnly,
-  idempotency,
+  financialAdministrator,
   validateParams(paymentIdParamSchema),
   validateBody(updatePaymentSchema),
+  authorizePayment,
+  idempotency,
   updatePaymentController,
 );
 paymentRoutes.delete(
   '/admin/:id',
   auth,
   tenant,
-  adminOnly,
+  financialAdministrator,
   validateParams(paymentIdParamSchema),
   validateBody(deletePaymentSchema),
   deletePaymentController,
@@ -92,7 +99,7 @@ paymentRoutes.patch(
   '/:id/reconcile',
   auth,
   tenant,
-  adminOnly,
+  financialAdministrator,
   validateParams(paymentIdParamSchema),
   reconcilePaymentController,
 );

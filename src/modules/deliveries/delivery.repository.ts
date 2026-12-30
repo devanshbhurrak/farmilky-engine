@@ -17,6 +17,7 @@ import { db } from '../../shared/db/client.js';
 import type { DBOrTx } from '../../shared/types/index.js';
 import {
   deliveries,
+  deliveryOutcomeReplays,
   deliveryItems,
   orderDeliveryAttempts,
   orders,
@@ -27,6 +28,7 @@ import {
   users,
 } from '../../shared/db/schema/index.js';
 import { deliverySlotEnum } from '../../shared/db/schema/enums.js';
+import { isNotVoidCounterEntry } from '../transactions/transaction.repository.js';
 import type {
   Delivery,
   NewDelivery,
@@ -62,7 +64,7 @@ export async function insertDeliveryIfAbsent(data: NewDelivery, dbOrTx: DBOrTx =
   const rows = await tx(dbOrTx)
     .insert(deliveries)
     .values(data)
-    .onConflictDoNothing({ target: deliveries.idempotencyKey })
+    .onConflictDoNothing({ target: [deliveries.tenantId, deliveries.idempotencyKey] })
     .returning({ id: deliveries.id });
   return rows[0] ?? null;
 }
@@ -146,7 +148,13 @@ export async function findDeliveryByIdempotencyKey(
       and(eq(deliveries.tenantId, tenantId), eq(deliveries.idempotencyKey, key), ACTIVE),
     )
     .limit(1);
-  return rows[0] ?? null;
+  const [alias] = await tx(dbOrTx).select({ delivery: deliveries, fingerprint: deliveryOutcomeReplays.fingerprint })
+    .from(deliveryOutcomeReplays)
+    .innerJoin(deliveries, and(eq(deliveries.id, deliveryOutcomeReplays.deliveryId), eq(deliveries.tenantId, deliveryOutcomeReplays.tenantId)))
+    .where(and(eq(deliveryOutcomeReplays.tenantId, tenantId), eq(deliveryOutcomeReplays.key, key), ACTIVE))
+    .limit(1);
+  return alias ? { delivery: alias.delivery, fingerprint: alias.fingerprint }
+    : rows[0] ? { delivery: rows[0], fingerprint: null } : null;
 }
 
 export async function findDeliveryByReference(
@@ -553,6 +561,7 @@ export async function findActiveChargeTransactionsForDelivery(
         eq(transactions.referenceType, referenceType),
         eq(transactions.referenceId, referenceId),
         eq(transactions.status, 'active'),
+        isNotVoidCounterEntry,
         eq(transactions.entryType, 'debit'),
       ),
     )
@@ -574,6 +583,7 @@ export async function findActiveCreditTransactionsForDelivery(
         eq(transactions.referenceType, referenceType),
         eq(transactions.referenceId, referenceId),
         eq(transactions.status, 'active'),
+        isNotVoidCounterEntry,
         eq(transactions.entryType, 'credit'),
       ),
     )

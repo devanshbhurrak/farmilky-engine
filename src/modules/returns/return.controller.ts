@@ -34,6 +34,6 @@ export const updateReturnStatusController = async (c: Context) => {
   const user = c.get('user') as AuthUser;
   const params = c.get('params') as ReturnIdParam;
   const body = c.get('body') as UpdateReturnStatusInput;
-  const updated = await updateStatus(user.tenantId, params.id, user.id, body);
+  const updated = await updateStatus(user.tenantId, params.id, user, body);
   return ok(c, updated);
 };

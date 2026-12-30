@@ -1,4 +1,5 @@
 import { and, eq, isNull, sql } from 'drizzle-orm';
+import { isNotVoidCounterEntry } from '../../modules/transactions/transaction.repository.js';
 import { db } from '../db/client.js';
 import { suppliers, transactions, users } from '../db/schema/index.js';
 import { logger } from '../utils/logger.js';
@@ -54,6 +55,7 @@ export async function auditAndReconcileBalances(
         eq(transactions.partyType, 'customer'),
         eq(transactions.partyId, users.id),
         eq(transactions.status, 'active'),
+        isNotVoidCounterEntry,
       ),
     )
     .where(

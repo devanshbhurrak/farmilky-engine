@@ -1,3 +1,4 @@
+import { financialAdministrator } from '../payments/payment.authorization.js';
 import { Hono } from 'hono';
 import type { HonoEnv } from '../../shared/types/index.js';
 import { adminOnly } from '../../shared/middleware/adminOnly.js';
@@ -94,7 +95,7 @@ userRoutes.post(
   '/admin/:id/adjustments',
   auth,
   tenant,
-  adminOnly,
+  financialAdministrator,
   idempotency,
   validateParams(userIdParamSchema),
   validateBody(userAdjustmentSchema),

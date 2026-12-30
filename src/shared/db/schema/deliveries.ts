@@ -8,6 +8,7 @@ import {
   text,
   timestamp,
   uuid,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
@@ -68,13 +69,14 @@ export const deliveries = pgTable(
       (): AnyPgColumn => deliveries.id,
     ),
     rescheduleReason: text('reschedule_reason'),
-    idempotencyKey: text('idempotency_key').unique(),
+    idempotencyKey: text('idempotency_key'),
     version: integer('version').notNull().default(1),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
     deletedAt: timestamp('deleted_at', { withTimezone: true }),
   },
   (t) => [
+    uniqueIndex('deliveries_tenant_idempotency_key_uidx').on(t.tenantId, t.idempotencyKey),
     index('deliveries_tenant_customer_date_idx').on(t.tenantId, t.customerId, t.deliveryDate),
     index('deliveries_tenant_reference_idx').on(t.tenantId, t.referenceType, t.referenceId),
     index('deliveries_tenant_date_slot_status_idx').on(t.tenantId, t.deliveryDate, t.deliverySlot, t.status),

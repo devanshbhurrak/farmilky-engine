@@ -1,13 +1,7 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 
-// Integration tests write to PostgreSQL. Opt in explicitly with
-// RUN_DB_INTEGRATION_TESTS=true after confirming DATABASE_URL targets a test DB.
-const hasDb = Boolean(
-  process.env.RUN_DB_INTEGRATION_TESTS === 'true' &&
-    process.env.DATABASE_URL &&
-    process.env.JWT_ACCESS_SECRET &&
-    process.env.JWT_REFRESH_SECRET,
-);
+// Opt-in runs the disposable database identity check in Vitest setup before importing tests.
+const hasDb = process.env.RUN_DB_INTEGRATION_TESTS === 'true';
 const describeDb = hasDb ? describe : describe.skip;
 
 export function dbOnly(name: string, fn: () => void): void {

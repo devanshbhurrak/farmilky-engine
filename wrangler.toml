@@ -54,4 +54,4 @@ UPI_NAME = "Farmilky"
 
 # Cron schedules are UTC. See src/worker.ts for the IST mapping.
 [triggers]
-crons = ["30 23 * * *", "30 17 * * *", "30 20 28-31 * *"]
+crons = ["30 23 * * *", "30 17 * * *", "30 20 28-31 * *", "*/15 * * * *"]

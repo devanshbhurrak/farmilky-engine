@@ -158,7 +158,7 @@ export async function createUserAdjustment(c: Context<HonoEnv>) {
   const params = c.get('params') as UserIdParam;
   const body = c.get('body') as UserAdjustmentInput;
 
-  const txn = await UserService.createAdjustment(user.tenantId, params.id, body, user.id);
+  const txn = await UserService.createAdjustment(user.tenantId, params.id, body, user);
   return created(c, txn);
 }
 

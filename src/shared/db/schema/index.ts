@@ -19,3 +19,5 @@ export * from './contact.js';
 export * from './job_queue.js';
 export * from './whatsapp.js';
 export * from './wholesale.js';
+export * from './deliveryCorrection.js';
+export * from './paymentOperations.js';

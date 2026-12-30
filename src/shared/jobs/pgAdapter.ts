@@ -12,6 +12,7 @@ export class PgAdapter implements JobQueueAdapter {
   private timer: NodeJS.Timeout | undefined;
   private workerId = randomUUID();
   private running = false;
+  private nextInvoicePoll = 0;
 
   async enqueue(queue: string, payload: unknown, opts?: EnqueueOpts): Promise<void> {
     await db.insert(jobQueue).values({
@@ -63,6 +64,15 @@ export class PgAdapter implements JobQueueAdapter {
     if (this.running) return;
     this.running = true;
     try {
+      const invoiceHandler = this.handlers.get('invoice-outbox');
+      if (invoiceHandler && Date.now() >= this.nextInvoicePoll) {
+        this.nextInvoicePoll = Date.now() + 900_000;
+        try {
+          await invoiceHandler({});
+        } catch (err) {
+          logger.error({ err }, 'Invoice outbox poll failed');
+        }
+      }
       const claimed = await db.execute(sql`
         UPDATE job_queue
         SET status = 'running', locked_at = now(), locked_by = ${this.workerId}, attempts = attempts + 1, updated_at = now()

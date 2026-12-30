@@ -1,3 +1,5 @@
+import { assertFinancialAdministrator } from '../../modules/payments/payment.authorization.js';
+import type { AuthUser } from '../types/index.js';
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client.js';
 import { enqueueWhatsAppNotification } from '../../modules/whatsapp/whatsapp.service.js';
@@ -25,6 +27,7 @@ export interface GenerateInvoiceOptions {
   /** Inclusive end date (YYYY-MM-DD) for early billing; defaults to last day of month. */
   billingCutoffDate?: string;
   adminId?: string;
+  actor?: AuthUser;
   generatedBy?: 'system' | 'admin';
   generatedByUserId?: string;
   notes?: string;
@@ -35,6 +38,7 @@ export interface BulkInvoiceOptions {
   isEarlyBilling?: boolean;
   billingCutoffDate?: string;
   adminId?: string;
+  actor?: AuthUser;
   generatedBy?: 'system' | 'admin';
   generatedByUserId?: string;
   notes?: string;
@@ -86,9 +90,8 @@ interface Totals {
   totalRefunds: number;
 }
 
-// Every active transaction lands in exactly one bucket. Reversal entries
-// (same txnType, flipped entryType, created by void/edit/delete) net against
-// their originals inside the same bucket.
+// The active-ledger query excludes voided originals and their counter-entries.
+// Unlinked credits and debits are bucketed by their actual transaction type.
 function computeTotals(
   txns: Array<{ txnType: string; entryType: string; amount: string | number | unknown }>,
 ): Totals {
@@ -264,6 +267,7 @@ export async function generateInvoice(
   }
 
   const result = await withTransaction(async (tx) => {
+    if (options.actor) await assertFinancialAdministrator(tenantId, options.actor, tx);
     const mm = String(month).padStart(2, '0');
     const startDate = `${year}-${mm}-01`;
     const monthEnd = lastDayOfMonth(year, month);
@@ -499,66 +503,76 @@ export async function syncInvoiceStatusAfterPayment(
   effectiveDate?: string,
 ): Promise<void> {
   try {
-    let invoice = null;
-    if (effectiveDate && /^\d{4}-\d{2}-\d{2}$/.test(effectiveDate)) {
-      const y = Number(effectiveDate.slice(0, 4));
-      const m = Number(effectiveDate.slice(5, 7));
-      invoice = await invoiceRepo.findByPeriod(tenantId, userId, m, y, db);
-    }
-    invoice ??= await invoiceRepo.findLatestNonVoid(tenantId, userId, db);
-    if (!invoice) return;
-
-    const mm = String(invoice.billingMonth).padStart(2, '0');
-    const startDate = `${invoice.billingYear}-${mm}-01`;
-    const endDate = invoice.billingCutoffDate ?? lastDayOfMonth(invoice.billingYear, invoice.billingMonth);
-
-    const txns = await findActiveByPartyAndPeriod(tenantId, 'customer', userId, startDate, endDate, db);
-    const { totalCharges, orderCredits, totalPayments, totalAdjustments, totalRefunds } =
-      computeTotals(txns);
-
-    const livePreviousBalance = await getPreviousBalance(
-      tenantId,
-      userId,
-      invoice.billingMonth,
-      invoice.billingYear,
-      db,
-    );
-
-    const newNet = netPayable({
-      previousBalance: livePreviousBalance,
-      totalCharges,
-      totalPayments,
-      orderCredits,
-      totalAdjustments,
-      totalRefunds,
-    });
-
-    const patch: Partial<typeof invoices.$inferInsert> = {
-      previousBalance: livePreviousBalance.toFixed(2),
-      totalCharges: totalCharges.toFixed(2),
-      orderCredits: orderCredits.toFixed(2),
-      totalPayments: totalPayments.toFixed(2),
-      totalAdjustments: totalAdjustments.toFixed(2),
-      totalRefunds: totalRefunds.toFixed(2),
-      netAmountDue: newNet.toFixed(2),
-    };
-
-    if (newNet < 0 || (newNet === 0 && totalPayments > 0)) {
-      patch.status = 'paid';
-      if (!invoice.paidAt) patch.paidAt = new Date();
-    } else if (totalPayments > 0) {
-      patch.status = 'partially_paid';
-      patch.paidAt = null;
-    } else {
-      // No payments remain — preserve sent/overdue rather than downgrading to draft.
-      if (invoice.status !== 'overdue' && invoice.status !== 'sent') patch.status = 'draft';
-      patch.paidAt = null;
-    }
-
-    await invoiceRepo.updateInvoice(tenantId, invoice.id, patch, db);
+    await refreshInvoiceFromLedger(tenantId, userId, effectiveDate, db);
   } catch (err) {
     logger.error({ err, tenantId, userId }, '[InvoiceSync] Failed to sync invoice status after payment');
   }
+}
+
+/** Recompute an existing invoice from the ledger and propagate failures to the caller. */
+export async function refreshInvoiceFromLedger(
+  tenantId: string,
+  userId: string,
+  effectiveDate: string | undefined,
+  tx: DBOrTx,
+): Promise<void> {
+  let invoice = null;
+  if (effectiveDate && /^\d{4}-\d{2}-\d{2}$/.test(effectiveDate)) {
+    const y = Number(effectiveDate.slice(0, 4));
+    const m = Number(effectiveDate.slice(5, 7));
+    invoice = await invoiceRepo.findByPeriod(tenantId, userId, m, y, tx);
+  }
+  invoice ??= await invoiceRepo.findLatestNonVoid(tenantId, userId, tx);
+  if (!invoice) return;
+
+  const mm = String(invoice.billingMonth).padStart(2, '0');
+  const startDate = `${invoice.billingYear}-${mm}-01`;
+  const endDate = invoice.billingCutoffDate ?? lastDayOfMonth(invoice.billingYear, invoice.billingMonth);
+
+  const txns = await findActiveByPartyAndPeriod(tenantId, 'customer', userId, startDate, endDate, tx);
+  const { totalCharges, orderCredits, totalPayments, totalAdjustments, totalRefunds } =
+    computeTotals(txns);
+
+  const livePreviousBalance = await getPreviousBalance(
+    tenantId,
+    userId,
+    invoice.billingMonth,
+    invoice.billingYear,
+    tx,
+  );
+
+  const newNet = netPayable({
+    previousBalance: livePreviousBalance,
+    totalCharges,
+    totalPayments,
+    orderCredits,
+    totalAdjustments,
+    totalRefunds,
+  });
+
+  const patch: Partial<typeof invoices.$inferInsert> = {
+    previousBalance: livePreviousBalance.toFixed(2),
+    totalCharges: totalCharges.toFixed(2),
+    orderCredits: orderCredits.toFixed(2),
+    totalPayments: totalPayments.toFixed(2),
+    totalAdjustments: totalAdjustments.toFixed(2),
+    totalRefunds: totalRefunds.toFixed(2),
+    netAmountDue: newNet.toFixed(2),
+  };
+
+  if (newNet < 0 || (newNet === 0 && totalPayments > 0)) {
+    patch.status = 'paid';
+    if (!invoice.paidAt) patch.paidAt = new Date();
+  } else if (totalPayments > 0) {
+    patch.status = 'partially_paid';
+    patch.paidAt = null;
+  } else {
+    // No payments remain — preserve sent/overdue rather than downgrading to draft.
+    if (invoice.status !== 'overdue' && invoice.status !== 'sent') patch.status = 'draft';
+    patch.paidAt = null;
+  }
+
+  await invoiceRepo.updateInvoice(tenantId, invoice.id, patch, tx);
 }
 
 /**

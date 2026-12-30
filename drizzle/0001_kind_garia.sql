@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX "manifests_tenant_date_slot_area_unique" ON "delivery_manifests" USING btree ("tenant_id","manifest_date","delivery_slot","area_id");

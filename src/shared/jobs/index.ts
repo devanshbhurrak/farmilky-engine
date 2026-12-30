@@ -29,6 +29,9 @@ export function getJobQueue(): JobQueueAdapter {
 }
 
 export async function registerRecurringJobs(adapter: JobQueueAdapter): Promise<void> {
+  if (!(adapter instanceof PgAdapter)) {
+    await adapter.scheduleRecurring('invoice-outbox', '*/15 * * * *', 'invoice-outbox', {});
+  }
   await adapter.scheduleRecurring('daily-delivery', '0 5 * * *', 'daily-delivery', {});
   await adapter.scheduleRecurring('end-of-day', '0 23 * * *', 'end-of-day', {});
   await adapter.scheduleRecurring('monthly-invoice', '0 2 1 * *', 'monthly-invoice', {});

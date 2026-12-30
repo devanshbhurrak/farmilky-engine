@@ -35,7 +35,7 @@ export const PERMISSION_META: Record<string, { label: string; group: string }> =
   'delivery.reschedule': { label: 'Reschedule deliveries', group: 'Deliveries' },
   'delivery.cancel': { label: 'Cancel deliveries', group: 'Deliveries' },
   'delivery.confirm': { label: 'Bulk confirm deliveries', group: 'Deliveries' },
-  'collection.record': { label: 'Record collections', group: 'Collections' },
+  'collection.record': { label: 'Collect payments for assigned deliveries', group: 'Collections' },
   'collection.view_history': { label: 'View collection history', group: 'Collections' },
   'customer.view_basic': { label: 'View basic customer info', group: 'Customers' },
   'area.view': { label: 'View areas', group: 'Areas' },

@@ -1,7 +1,8 @@
+import { assertFinancialAdministrator } from '../payments/payment.authorization.js';
 import { db } from '../../shared/db/client.js';
 import { withTransaction } from '../../shared/db/transaction.js';
 import { AppError } from '../../shared/middleware/errorHandler.js';
-import type { DBOrTx, DrizzleTx } from '../../shared/types/index.js';
+import type { AuthUser, DBOrTx, DrizzleTx } from '../../shared/types/index.js';
 import { buildMeta, parsePagination } from '../../shared/utils/pagination.js';
 import { istToday, toDateOnlyString } from '../../shared/utils/dateUtils.js';
 import { transactionService } from '../transactions/transaction.service.js';
@@ -118,10 +119,12 @@ export async function listAdmin(tenantId: string, query: ReturnListQuery, dbOrTx
 export async function updateStatus(
   tenantId: string,
   returnId: string,
-  adminId: string,
+  actor: AuthUser | string,
   input: UpdateReturnStatusInput,
   tx?: DrizzleTx,
 ) {
+  const admin = typeof actor === 'string' ? { id: actor, tenantId, role: 'admin' } : actor;
+  const adminId = admin.id;
   const { status, adminNotes, refundAmount } = input;
   const needsRefund = status === 'approved' || status === 'completed';
   if (needsRefund && (refundAmount === undefined || refundAmount <= 0)) {
@@ -130,10 +133,11 @@ export async function updateStatus(
   let syncUserId: string | null = null;
   let syncDate: string | undefined;
   const run = async (t: DrizzleTx) => {
+    await assertFinancialAdministrator(tenantId, admin, t);
     const ret = await findReturnById(tenantId, returnId, t);
     if (!ret) throw new AppError('Return not found', 404);
     const order = await findOrderById(tenantId, ret.orderId, t);
-    if (!order) throw new AppError('Order not found', 404);
+    if (!order || order.userId !== ret.userId) throw new AppError('Order not found for return', 404);
 
     // Rejecting a return voids any previously created return_refund so the
     // customer ledger never keeps money for a denied return.

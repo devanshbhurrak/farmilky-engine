@@ -1,3 +1,5 @@
+import { assertFinancialAdministrator } from '../payments/payment.authorization.js';
+import { withTransaction } from '../../shared/db/transaction.js';
 import type { Context } from 'hono';
 import type { AuthUser } from '../../shared/types/index.js';
 import { AppError } from '../../shared/middleware/errorHandler.js';
@@ -82,6 +84,7 @@ export const generateInvoiceAdminController = async (c: Context) => {
     billingCutoffDate: body.billingCutoffDate,
     generatedBy: 'admin',
     adminId: user.id,
+    actor: user,
     notes: body.notes,
   });
   const message =
@@ -104,6 +107,7 @@ export const bulkGenerateInvoicesController = async (c: Context) => {
     billingCutoffDate: body.billingCutoffDate,
     generatedBy: 'admin',
     adminId: user.id,
+    actor: user,
   });
   return ok(c, {
     message: `Bulk generation complete: ${results.generated} generated, ${results.skipped} skipped, ${results.errors.length} errors.`,
@@ -123,6 +127,7 @@ export const regenerateInvoiceAdminController = async (c: Context) => {
     billingCutoffDate: invoice.billingCutoffDate ?? undefined,
     generatedBy: 'admin',
     adminId: user.id,
+    actor: user,
     notes: body.notes,
   });
   return ok(c, { message: 'Invoice regenerated.', invoice: addBillingPeriod(result.invoice) });
@@ -133,38 +138,41 @@ export const updateInvoiceStatusController = async (c: Context) => {
   const params = c.get('params') as InvoiceIdParam;
   const body = c.get('body') as UpdateStatusInput;
 
-  const invoice = await invoiceRepo.findById(user.tenantId, params.id);
-  if (!invoice) throw new AppError('Invoice not found', 404);
+  return withTransaction(async (tx) => {
+    await assertFinancialAdministrator(user.tenantId, user, tx);
+    const invoice = await invoiceRepo.findById(user.tenantId, params.id, tx);
+    if (!invoice) throw new AppError('Invoice not found', 404);
 
-  if (invoice.status === 'void' && body.status !== 'void') {
-    return fail(c, 'Cannot update status of a voided invoice. Regenerate it instead.', 400);
-  }
-  if (body.status === 'void' && !body.voidReason?.trim()) {
-    return fail(c, 'A reason is required when voiding an invoice.', 400);
-  }
+    if (invoice.status === 'void' && body.status !== 'void') {
+      return fail(c, 'Cannot update status of a voided invoice. Regenerate it instead.', 400);
+    }
+    if (body.status === 'void' && !body.voidReason?.trim()) {
+      return fail(c, 'A reason is required when voiding an invoice.', 400);
+    }
 
-  const patch: {
-    status?: UpdateStatusInput['status'];
-    voidReason?: string;
-    voidedByUserId?: string;
-    paidAt?: Date | null;
-    sentAt?: Date;
-    sentVia?: 'whatsapp' | 'email' | 'manual';
-  } = {
-    status: body.status,
-  };
-  if (body.status === 'void') {
-    patch.voidReason = body.voidReason!.trim();
-    patch.voidedByUserId = user.id;
-  }
-  if (body.status === 'paid' && !invoice.paidAt) patch.paidAt = new Date();
-  if (body.status === 'sent' && !invoice.sentAt) {
-    patch.sentAt = new Date();
-    patch.sentVia = 'whatsapp';
-  }
+    const patch: {
+      status?: UpdateStatusInput['status'];
+      voidReason?: string;
+      voidedByUserId?: string;
+      paidAt?: Date | null;
+      sentAt?: Date;
+      sentVia?: 'whatsapp' | 'email' | 'manual';
+    } = {
+      status: body.status,
+    };
+    if (body.status === 'void') {
+      patch.voidReason = body.voidReason!.trim();
+      patch.voidedByUserId = user.id;
+    }
+    if (body.status === 'paid' && !invoice.paidAt) patch.paidAt = new Date();
+    if (body.status === 'sent' && !invoice.sentAt) {
+      patch.sentAt = new Date();
+      patch.sentVia = 'whatsapp';
+    }
 
-  const updated = await invoiceRepo.updateInvoice(user.tenantId, params.id, patch);
-  return ok(c, { message: 'Status updated.', invoice: addBillingPeriod(updated) });
+    const updated = await invoiceRepo.updateInvoice(user.tenantId, params.id, patch, tx);
+    return ok(c, { message: 'Status updated.', invoice: addBillingPeriod(updated) });
+  });
 };
 
 export const sendInvoiceWhatsAppController = async (c: Context) => {

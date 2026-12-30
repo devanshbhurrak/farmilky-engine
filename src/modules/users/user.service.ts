@@ -1,3 +1,4 @@
+import { assertFinancialAdministrator } from '../payments/payment.authorization.js';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { sql } from 'drizzle-orm';
@@ -9,7 +10,7 @@ import { generateTokenId, sha256 } from '../../shared/utils/crypto.js';
 import { buildMeta, parsePagination } from '../../shared/utils/pagination.js';
 import { AppError } from '../../shared/middleware/errorHandler.js';
 import { DELIVERY_ROLES } from '../../shared/constants/permissions.js';
-import type { DBOrTx, DrizzleTx } from '../../shared/types/index.js';
+import type { AuthUser, DBOrTx, DrizzleTx } from '../../shared/types/index.js';
 import type {
   AdminBalanceSummaryQuery,
   AdminCreateUserInput,
@@ -445,12 +446,14 @@ export class UserService {
     tenantId: string,
     userId: string,
     input: UserAdjustmentInput,
-    createdById: string,
+    actor: AuthUser,
     tx?: DrizzleTx,
   ) {
+    const createdById = actor.id;
     let syncUserId: string | null = null;
     let syncDate: string | undefined;
     const run = async (dbOrTx: DrizzleTx) => {
+      await assertFinancialAdministrator(tenantId, actor, dbOrTx);
       const user = await findUserById(userId, tenantId, dbOrTx);
       if (!user) throw new AppError('User not found', 404);
       if (user.role !== 'customer') {

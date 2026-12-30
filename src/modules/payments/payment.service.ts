@@ -1,3 +1,5 @@
+import { assertFinancialAdministrator, assertPaymentCustomer, assertFinancialTransactionCustomer } from './payment.authorization.js';
+import type { AuthUser } from '../../shared/types/index.js';
 import { db } from '../../shared/db/client.js';
 import { withTransaction } from '../../shared/db/transaction.js';
 import { users } from '../../shared/db/schema/users.js';
@@ -32,47 +34,43 @@ async function fireInvoiceSync(tenantId: string, userId: string, effectiveDate?:
   }
 }
 
-export async function recordPayment(
+export async function prepareCustomerReceipt(
   tenantId: string,
   input: RecordPaymentInput,
-  adminId: string,
-  tx?: DrizzleTx,
+  admin: AuthUser,
+  t: DrizzleTx,
 ) {
-  let syncUserId: string | null = null;
-  let syncDate: string | undefined;
-  const run = async (t: DrizzleTx) => {
-    const effectiveDate = input.receivedDate ?? input.date ?? toDateOnlyString(istToday());
-    const txn = await transactionService.createTransaction(
-      {
-        tenantId,
-        partyType: 'customer',
-        partyId: input.userId,
-        txnType: 'payment',
-        entryType: 'credit',
-        amount: input.amount,
-        effectiveDate,
-        receivedDate: effectiveDate,
-        paymentMethod: input.paymentMethod ?? 'cash',
-        paymentRef: input.paymentRef ?? input.transactionId ?? null,
-        description: input.description ?? 'Payment received',
-        notes: input.notes ?? null,
-        createdById: adminId,
-      },
-      t,
-    );
+  const adminId = admin.id;
+  await assertFinancialAdministrator(tenantId, admin, t);
+  await assertPaymentCustomer(tenantId, input.userId, t);
+  const effectiveDate = input.receivedDate ?? input.date ?? toDateOnlyString(istToday());
+  const txn = await transactionService.createTransaction(
+    {
+      tenantId,
+      partyType: 'customer',
+      partyId: input.userId,
+      txnType: 'payment',
+      entryType: 'credit',
+      amount: input.amount,
+      effectiveDate,
+      receivedDate: effectiveDate,
+      paymentMethod: input.paymentMethod ?? 'cash',
+      paymentRef: input.paymentRef ?? input.transactionId ?? null,
+      description: input.description ?? 'Payment received',
+      notes: input.notes ?? null,
+      createdById: adminId,
+    },
+    t,
+  );
 
-    // Automatic FIFO settlement across open customer debits
-    await settlementService.allocateFifo(tenantId, txn.id, t);
+  // Automatic FIFO settlement across open customer debits
+  await settlementService.allocateFifo(tenantId, txn.id, t);
 
-    syncUserId = input.userId;
-    syncDate = effectiveDate;
-    return txn;
-  };
-  const result = tx ? await run(tx) : await withTransaction(run);
-  if (syncUserId) await fireInvoiceSync(tenantId, syncUserId, syncDate);
+  return txn;
+}
 
-  // Enqueue WhatsApp payment_received notification after transaction commits
-  void db
+function notifyCustomerReceipt(tenantId: string, input: RecordPaymentInput, result: Awaited<ReturnType<typeof prepareCustomerReceipt>>) {
+  return db
     .select({ name: users.name, phone: users.phone })
     .from(users)
     .where(eq(users.id, input.userId))
@@ -90,31 +88,47 @@ export async function recordPayment(
           customer.name,
           String(input.amount),
           input.paymentMethod ?? 'cash',
-          syncDate ?? '',
+          result.effectiveDate,
         ],
         idempotencyKey: `payment_received:${tenantId}:${result.id}`,
       });
     })
     .catch(() => undefined);
+}
 
+export async function recordPayment(
+  tenantId: string,
+  input: RecordPaymentInput,
+  actor: AuthUser | string,
+  tx?: DrizzleTx,
+) {
+  const admin = typeof actor === 'string' ? { id: actor, tenantId, role: 'admin' } : actor;
+  const run = (t: DrizzleTx) => prepareCustomerReceipt(tenantId, input, admin, t);
+  const result = tx ? await run(tx) : await withTransaction(run);
+  await fireInvoiceSync(tenantId, input.userId, result.effectiveDate);
+  void notifyCustomerReceipt(tenantId, input, result);
   return result;
+}
+
+export async function finishCustomerReceipt(tenantId: string, input: RecordPaymentInput, result: Awaited<ReturnType<typeof prepareCustomerReceipt>>) {
+  await fireInvoiceSync(tenantId, input.userId, result.effectiveDate);
+  await notifyCustomerReceipt(tenantId, input, result);
 }
 
 export async function updatePayment(
   paymentTxnId: string,
   tenantId: string,
   input: UpdatePaymentInput,
-  adminId: string,
+  actor: AuthUser | string,
   tx?: DrizzleTx,
 ) {
   let syncUserId: string | null = null;
   let syncDate: string | undefined;
+  const admin = typeof actor === 'string' ? { id: actor, tenantId, role: 'admin' } : actor;
+  const adminId = admin.id;
   const run = async (t: DrizzleTx) => {
-    const original = await findPaymentById(paymentTxnId, tenantId, t);
-    if (!original) throw new AppError('Payment transaction not found', 404);
-    if (original.txnType !== 'payment') {
-      throw new AppError('Only payment transactions can be edited here', 400);
-    }
+    await assertFinancialAdministrator(tenantId, admin, t);
+    await requireCustomerPayment(paymentTxnId, tenantId, t);
     const patch: Partial<CreateTxnParams> = {};
     if (input.amount !== undefined) patch.amount = input.amount;
     if (input.description !== undefined) patch.description = input.description;
@@ -150,17 +164,16 @@ export async function deletePayment(
   paymentTxnId: string,
   tenantId: string,
   input: DeletePaymentInput,
-  adminId: string,
+  actor: AuthUser | string,
   tx?: DrizzleTx,
 ) {
   let syncUserId: string | null = null;
   let syncDate: string | undefined;
+  const admin = typeof actor === 'string' ? { id: actor, tenantId, role: 'admin' } : actor;
+  const adminId = admin.id;
   const run = async (t: DrizzleTx) => {
-    const original = await findPaymentById(paymentTxnId, tenantId, t);
-    if (!original) throw new AppError('Payment transaction not found', 404);
-    if (original.txnType !== 'payment') {
-      throw new AppError('Only payment transactions can be deleted here', 400);
-    }
+    await assertFinancialAdministrator(tenantId, admin, t);
+    const original = await requireCustomerPayment(paymentTxnId, tenantId, t);
     const result = await transactionService.deleteTransaction(
       paymentTxnId,
       tenantId,
@@ -184,15 +197,14 @@ export async function deletePayment(
 export async function reconcilePayment(
   paymentTxnId: string,
   tenantId: string,
-  adminId: string,
+  actor: AuthUser | string,
   tx?: DrizzleTx,
 ) {
+  const admin = typeof actor === 'string' ? { id: actor, tenantId, role: 'admin' } : actor;
+  const adminId = admin.id;
   const run = async (t: DrizzleTx) => {
-    const original = await findPaymentById(paymentTxnId, tenantId, t);
-    if (!original) throw new AppError('Payment transaction not found', 404);
-    if (original.txnType !== 'payment') {
-      throw new AppError('Only payment transactions can be reconciled', 400);
-    }
+    await assertFinancialAdministrator(tenantId, admin, t);
+    const original = await requireCustomerPayment(paymentTxnId, tenantId, t);
     if (original.status !== 'active') throw new AppError('Only active payments can be reconciled', 400);
     if (original.reconciled) return original;
     const updated = await updateTransaction(
@@ -206,6 +218,16 @@ export async function reconcilePayment(
   };
   if (tx) return run(tx);
   return withTransaction(run);
+}
+
+export async function requireCustomerPayment(id: string, tenantId: string, dbOrTx: DBOrTx = db) {
+  const payment = await findPaymentById(id, tenantId, dbOrTx);
+  if (!payment) throw new AppError('Payment transaction not found', 404);
+  if (payment.partyType !== 'customer' || payment.txnType !== 'payment' || payment.entryType !== 'credit') {
+    throw new AppError('Expected a customer payment receipt', 400);
+  }
+  await assertFinancialTransactionCustomer(tenantId, payment.partyId, dbOrTx);
+  return payment;
 }
 
 function roundMoney(value: number): number {

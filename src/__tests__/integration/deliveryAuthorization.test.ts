@@ -8,7 +8,7 @@ dbOnly('operational delivery authorization', () => {
     const { default: jwt } = await import('jsonwebtoken');
     const { and, eq, sql } = await import('drizzle-orm');
     const { db } = await import('../../shared/db/client.js');
-    const { areas, users, orders, deliveryManifests, manifestEntries, deliveries, subscriptionDeliveries, orderDeliveryAttempts } = await import('../../shared/db/schema/index.js');
+    const { areas, tenants, users, orders, deliveryManifests, manifestEntries, deliveries, subscriptionDeliveries, orderDeliveryAttempts } = await import('../../shared/db/schema/index.js');
     const { env } = await import('../../shared/config/env.js');
     const { onError } = await import('../../shared/middleware/errorHandler.js');
     const { TenantService } = await import('../../modules/tenants/tenant.service.js');
@@ -179,8 +179,8 @@ dbOnly('operational delivery authorization', () => {
     const beforeStock = await db.execute(sql`select stock from product_variants where id = ${variantId}`);
     const beforeBalance = await db.execute(sql`select account_balance from users where id = ${customer.user.id}`);
     // Hold the reference lock until both independent HTTP transactions are
-    // observed waiting on this PostgreSQL backend. This proves contention at
-    // the state-transition boundary without depending on request timing.
+    // observed waiting behind this PostgreSQL backend. Row locks can queue
+    // the second request behind the first waiter rather than the lock holder.
     const barrier = new Client({ connectionString: process.env.DATABASE_URL });
     await barrier.connect();
     let requests: Promise<Response>[] = [];
@@ -196,7 +196,16 @@ dbOnly('operational delivery authorization', () => {
       let blocked = 0;
       while (Date.now() < deadline && blocked < 2) {
         const observed = await barrier.query(
-          'select count(*)::int as waiting from pg_stat_activity where datname = current_database() and $1 = any(pg_blocking_pids(pid))',
+          `with recursive wait_edges as (
+             select pid, unnest(pg_blocking_pids(pid)) as blocker
+             from pg_stat_activity
+             where datname = current_database() and wait_event_type = 'Lock'
+           ), waiters(pid) as (
+             select pid from wait_edges where blocker = $1
+             union
+             select edge.pid from wait_edges edge join waiters on edge.blocker = waiters.pid
+           )
+           select count(*)::int as waiting from waiters`,
           [blockerPid],
         );
         blocked = Number(observed.rows[0].waiting);
@@ -264,10 +273,12 @@ dbOnly('operational delivery authorization', () => {
     const orderResult = await call('/orders/admin/' + order.id + '/delivery-outcome', 'POST', agent.token, { status: 'delivered' });
     expect(orderResult.status, await orderResult.clone().text()).toBe(200);
     await reject('/orders/admin/' + order.id + '/delivery-outcome', 'POST', agent.token, { status: 'failed' }, 409);
-    await reject('/deliveries/admin/outcome', 'POST', agent.token, {
+    const completedOrderOutcome = {
       customerId: customer.user.id, type: 'order', referenceType: 'order', referenceId: order.id,
       deliveryDate: today, deliverySlot: 'morning', status: 'failed', reason: 'incorrect alternate outcome',
-    });
+    };
+    await reject('/deliveries/admin/outcome', 'POST', agent.token, completedOrderOutcome, 409);
+    await reject('/deliveries/admin/outcome', 'POST', partner.token, completedOrderOutcome);
     // A manifest assignment authorizes only the entry and date it actually covers.
     const past = toDateOnlyString(addDays(today, -3));
     const [manifest] = await db.insert(deliveryManifests).values({
@@ -301,6 +312,13 @@ dbOnly('operational delivery authorization', () => {
     const pendingDate = toDateOnlyString(addDays(today, -2));
     const assignedPending = await recordDeliveryOutcome(tenantId, { ...unified(otherCustomer.user.id, otherSub.id, pendingDate), type: 'subscription', referenceType: 'subscription', deliverySlot: 'morning', status: 'pending' }, admin);
     const unassignedPending = await recordDeliveryOutcome(tenantId, { ...unified(customer.user.id, sub.id, pendingDate), type: 'subscription', referenceType: 'subscription', deliverySlot: 'morning', status: 'pending' }, admin);
+    const pendingCorrection = await call(`/deliveries/admin/${assignedPending.delivery.id}/correct`, 'PATCH', reg.accessToken, {
+      expectedVersion: assignedPending.delivery.version, status: 'failed', reason: 'must use fulfillment first',
+    });
+    expect(pendingCorrection.status).toBe(409);
+    expect(await pendingCorrection.text()).toContain('Record a delivery outcome before correcting it');
+    const [afterPendingCorrection] = await db.select().from(deliveries).where(eq(deliveries.id, assignedPending.delivery.id));
+    expect(afterPendingCorrection).toMatchObject({ status: 'pending', version: assignedPending.delivery.version });
     const unconfirmed = await call('/deliveries/admin/unconfirmed', 'GET', partner.token);
     expect(unconfirmed.status).toBe(200);
     expect(await unconfirmed.clone().text()).toContain(assignedPending.delivery.id);
@@ -322,6 +340,7 @@ dbOnly('operational delivery authorization', () => {
     // A revoked administrator token cannot regrant its own delivery permission.
     await db.update(users).set({ role: 'agent' }).where(eq(users.id, admin.id));
     await reject('/permissions/roles/agent', 'PUT', reg.accessToken, { permissions: configured });
+    await reject('/permissions/roles', 'GET', reg.accessToken, undefined);
     await reject('/deliveries/admin/' + id, 'GET', reg.accessToken, undefined);
     await db.update(users).set({ role: 'admin' }).where(eq(users.id, admin.id));
     const adminDetail = await call('/deliveries/admin/' + id, 'GET', reg.accessToken);
@@ -363,5 +382,9 @@ dbOnly('operational delivery authorization', () => {
     expect(orderFailure).toMatchObject({ status: 'failed', handledById: null });
     const completed = await db.select().from(manifestEntries).where(eq(manifestEntries.manifestId, todayManifest.id));
     expect(completed.map(entry => entry.status)).toEqual(['failed', 'failed']);
+    await db.update(tenants).set({ isActive: false }).where(eq(tenants.id, tenantId));
+    await reject('/deliveries/admin/' + id, 'GET', reg.accessToken, undefined);
+    await reject('/permissions/roles', 'GET', reg.accessToken, undefined);
+    await reject('/permissions/roles/agent', 'PUT', reg.accessToken, { permissions: configured });
   }, 180_000);
 });

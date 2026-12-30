@@ -7,7 +7,7 @@ dbOnly('delivery payment authorization', () => {
     const { default: jwt } = await import('jsonwebtoken');
     const { and, eq } = await import('drizzle-orm');
     const { db } = await import('../../shared/db/client.js');
-    const { areas, deliveries, rolePermissions, transactions, users } = await import('../../shared/db/schema/index.js');
+    const { areas, deliveries, rolePermissions, transactions, users, tenants, transactionSettlements, deliveryCorrectionAudits, invoiceSyncOutbox } = await import('../../shared/db/schema/index.js');
     const { env } = await import('../../shared/config/env.js');
     const { onError } = await import('../../shared/middleware/errorHandler.js');
     const { TenantService } = await import('../../modules/tenants/tenant.service.js');
@@ -73,7 +73,7 @@ dbOnly('delivery payment authorization', () => {
     const sub = await createSubscription(tenantId, customer.user.id, { ...subscriptionInput, areaId: agentArea.id } as never, admin);
     const partnerSub = await createSubscription(tenantId, partnerCustomer.user.id, { ...subscriptionInput, areaId: partnerArea.id } as never, admin);
     const today = toDateOnlyString(istToday());
-    const outcomeInput = (customerId: string, referenceId: string) => ({
+    const outcomeInput = (customerId: string, referenceId: string): Parameters<typeof recordDeliveryOutcome>[1] => ({
       customerId, referenceId, referenceType: 'subscription', type: 'subscription',
       deliveryDate: today, deliverySlot: 'morning', status: 'delivered',
     });
@@ -81,7 +81,11 @@ dbOnly('delivery payment authorization', () => {
     const partnerOutcome = await recordDeliveryOutcome(tenantId, outcomeInput(partnerCustomer.user.id, partnerSub.id), admin);
     const delivery = outcome.delivery;
     const partnerDelivery = partnerOutcome.delivery;
+    const { paymentRoutes } = await import('../../modules/payments/payment.routes.js');
+    const { transactionRoutes } = await import('../../modules/transactions/transaction.routes.js');
     const app = new Hono();
+    app.route('/api/payments', paymentRoutes);
+    app.route('/api/transactions', transactionRoutes);
     app.route('/api/deliveries', deliveryRoutes);
     app.onError(onError);
     const pay = (token: string | undefined, deliveryId = delivery.id, amount = 10) => app.request(
@@ -96,11 +100,27 @@ dbOnly('delivery payment authorization', () => {
       },
     );
     const snapshot = async () => ({
-      delivery: (await db.select().from(deliveries).where(eq(deliveries.id, delivery.id)))[0],
-      transactions: await db.select().from(transactions)
-        .where(and(eq(transactions.tenantId, tenantId), eq(transactions.referenceId, delivery.id))),
-      partnerDelivery: (await db.select().from(deliveries).where(eq(deliveries.id, partnerDelivery.id)))[0],
+      deliveries: await db.select().from(deliveries).where(eq(deliveries.tenantId, tenantId)).orderBy(deliveries.id),
+      transactions: await db.select().from(transactions).where(eq(transactions.tenantId, tenantId)).orderBy(transactions.id),
+      balances: await db.select({ id: users.id, balance: users.accountBalance })
+        .from(users).where(eq(users.tenantId, tenantId)).orderBy(users.id),
+      settlements: await db.select().from(transactionSettlements)
+        .where(eq(transactionSettlements.tenantId, tenantId)).orderBy(transactionSettlements.id),
+      audits: await db.select().from(deliveryCorrectionAudits)
+        .where(eq(deliveryCorrectionAudits.tenantId, tenantId)).orderBy(deliveryCorrectionAudits.id),
+      outbox: await db.select().from(invoiceSyncOutbox).where(eq(invoiceSyncOutbox.tenantId, tenantId)).orderBy(invoiceSyncOutbox.id),
     });
+    const send = (path: string, token: string, body: object, method = 'POST') => app.request(path, {
+      method,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+    const rejectWithoutWrites = async (request: () => Promise<Response> | Response, status: number) => {
+      const before = await snapshot();
+      const response = await request();
+      expect(response.status, await response.clone().text()).toBe(status);
+      expect(await snapshot()).toEqual(before);
+    };
     const reject = async (token: string | undefined, status = 403, deliveryId = delivery.id) => {
       const before = await snapshot();
       const response = await pay(token, deliveryId);
@@ -115,11 +135,38 @@ dbOnly('delivery payment authorization', () => {
     await reject(staleAdmin.token, 403);
     await reject(otherTenant.accessToken, 404);
 
+    const record = (token: string, userId = customer.user.id) =>
+      send('/api/payments/admin/record', token, { userId, amount: 5, paymentMethod: 'cash' });
+    await db.insert(rolePermissions).values({ tenantId, role: 'delivery_partner', permissions: [PERMISSIONS.DELIVERY_FULFILL] });
+    await rejectWithoutWrites(() => record(partner.token, partnerCustomer.user.id), 403);
+    await rejectWithoutWrites(() => pay(partner.token, partnerDelivery.id), 403);
+    await db.delete(rolePermissions)
+      .where(and(eq(rolePermissions.tenantId, tenantId), eq(rolePermissions.role, 'delivery_partner')));
+    await rejectWithoutWrites(() => record(partner.token, customer.user.id), 403);
+    await rejectWithoutWrites(() => record(staleAdmin.token), 403);
+    await rejectWithoutWrites(() => record(reg.accessToken, supplier.id), 404);
+    await rejectWithoutWrites(() => record(otherTenant.accessToken), 404);
+    await db.update(tenants).set({ isActive: false }).where(eq(tenants.id, tenantId));
+    await rejectWithoutWrites(() => record(reg.accessToken), 403);
+    await rejectWithoutWrites(() => pay(agent.token), 403);
+    await db.update(tenants).set({ isActive: true }).where(eq(tenants.id, tenantId));
+
+    const embedded = () => send('/api/deliveries/admin/outcome', agent.token, {
+      ...outcomeInput(customer.user.id, sub.id),
+      paymentReceived: { amount: 10, paymentMethod: 'cash' },
+    });
+
+
     await db.insert(rolePermissions).values({ tenantId, role: 'agent', permissions: [PERMISSIONS.DELIVERY_BOARD_VIEW] });
     await reject(agent.token, 403);
     await db.update(rolePermissions)
+      .set({ permissions: [PERMISSIONS.DELIVERY_FULFILL] })
+      .where(and(eq(rolePermissions.tenantId, tenantId), eq(rolePermissions.role, 'agent')));
+    await rejectWithoutWrites(embedded, 403);
+    await db.update(rolePermissions)
       .set({ permissions: [PERMISSIONS.COLLECTION_RECORD] })
       .where(and(eq(rolePermissions.tenantId, tenantId), eq(rolePermissions.role, 'agent')));
+    await rejectWithoutWrites(embedded, 403);
     await db.update(users).set({ isActive: false }).where(eq(users.id, agent.id));
     await reject(agent.token, 403);
     await db.update(users).set({ isActive: true }).where(eq(users.id, agent.id));
@@ -130,6 +177,50 @@ dbOnly('delivery payment authorization', () => {
     expect(agentData.data.transaction.createdById).toBe(agent.id);
     expect(agentData.data.paymentStatus).toBe('partially_paid');
     expect(agentData.data.outstanding).toBe(50);
+    const beforeReplay = await snapshot();
+    const cached = await pay(agent.token);
+    expect(cached.status, await cached.clone().text()).toBe(200);
+    expect(await cached.json()).toEqual({ success: true, data: agentData.data });
+    expect(await snapshot()).toEqual(beforeReplay);
+
+    // Identical HTTP payloads are eligible for the short response replay.
+    await db.update(rolePermissions).set({ permissions: [PERMISSIONS.DELIVERY_FULFILL] })
+      .where(and(eq(rolePermissions.tenantId, tenantId), eq(rolePermissions.role, 'agent')));
+    await rejectWithoutWrites(() => pay(agent.token), 403);
+    await db.update(rolePermissions).set({ permissions: [PERMISSIONS.COLLECTION_RECORD] })
+      .where(and(eq(rolePermissions.tenantId, tenantId), eq(rolePermissions.role, 'agent')));
+    await db.update(areas).set({ assignedAgentId: partner.id }).where(eq(areas.id, agentArea.id));
+    await rejectWithoutWrites(() => pay(agent.token), 403);
+    await db.update(areas).set({ assignedAgentId: agent.id }).where(eq(areas.id, agentArea.id));
+
+    const nextDay = toDateOnlyString(new Date(Date.parse(today) + 86_400_000));
+    const [pending] = await db.insert(deliveries).values({
+      tenantId, customerId: customer.user.id, type: 'subscription', referenceType: 'subscription',
+      referenceId: sub.id, deliveryDate: nextDay, deliverySlot: 'morning',
+    }).returning();
+    const advance = await pay(agent.token, pending.id, 5);
+    expect(advance.status, await advance.clone().text()).toBe(200);
+    await db.update(rolePermissions).set({ permissions: [
+      PERMISSIONS.COLLECTION_RECORD, PERMISSIONS.DELIVERY_FULFILL, PERMISSIONS.DELIVERY_INSTANT,
+    ] }).where(and(eq(rolePermissions.tenantId, tenantId), eq(rolePermissions.role, 'agent')));
+    await rejectWithoutWrites(() => send('/api/deliveries/admin/outcome', agent.token, {
+      ...outcomeInput(customer.user.id, sub.id), deliveryDate: nextDay,
+      paymentReceived: { amount: 10, paymentMethod: 'cash' },
+    }), 403);
+
+    const instantInput = {
+      customerId: customer.user.id,
+      deliveryDate: today,
+      items: [{ productId: product.id, variantId, productName: product.name, quantity: 1, unitPrice: 60 }],
+      idempotencyKey: `a03-instant-${slug}`,
+      paymentReceived: { amount: 10, paymentMethod: 'cash' },
+    };
+    const instant = await send('/api/deliveries/admin/instant', agent.token, instantInput);
+    expect(instant.status, await instant.clone().text()).toBe(201);
+    await db.update(rolePermissions).set({ permissions: [PERMISSIONS.DELIVERY_INSTANT] })
+      .where(and(eq(rolePermissions.tenantId, tenantId), eq(rolePermissions.role, 'agent')));
+    await rejectWithoutWrites(() => send('/api/deliveries/admin/instant', agent.token, instantInput), 403);
+
 
     const partnerPay = await pay(partner.token, partnerDelivery.id, 20);
     expect(partnerPay.status, await partnerPay.clone().text()).toBe(200);
@@ -143,6 +234,21 @@ dbOnly('delivery payment authorization', () => {
     const adminData = await adminPay.json() as { data: { paymentStatus: string; outstanding: number } };
     expect(adminData.data.paymentStatus).toBe('paid');
     expect(adminData.data.outstanding).toBe(0);
+
+    const currentAdmin = await makeOperator('admin', 7);
+    const recorded = await record(currentAdmin.token, partnerCustomer.user.id);
+    expect(recorded.status, await recorded.clone().text()).toBe(201);
+    const { data: receipt } = await recorded.json() as { data: { id: string; createdById: string } };
+    expect(receipt.createdById).toBe(currentAdmin.id);
+    const edit = (token: string) => send(`/api/transactions/${receipt.id}`, token, { amount: 6 }, 'PUT');
+    await rejectWithoutWrites(() => edit(partner.token), 403);
+    await rejectWithoutWrites(() => edit(otherTenant.accessToken), 404);
+    const corrected = await edit(currentAdmin.token);
+    expect(corrected.status, await corrected.clone().text()).toBe(200);
+    await db.update(users).set({ role: 'agent' }).where(eq(users.id, currentAdmin.id));
+    await rejectWithoutWrites(() => record(currentAdmin.token, partnerCustomer.user.id), 403);
+    await rejectWithoutWrites(() => edit(currentAdmin.token), 403);
+
 
     await db.delete(rolePermissions)
       .where(and(eq(rolePermissions.tenantId, tenantId), eq(rolePermissions.role, 'agent')));

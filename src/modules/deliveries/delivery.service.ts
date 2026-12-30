@@ -1,4 +1,5 @@
-import { assertOperationalActor, assertCorrectionOrConflict, assertDeliveryAssignment, assertAssignedArea, deliveryAssignmentCondition, DELIVERY_CAPABILITIES } from './delivery.authorization.js';
+import { assertCollectionActor, assertFinancialAdministrator, authorizeDeliveryCollection } from '../payments/payment.authorization.js';
+import { assertOperationalActor, assertDeliveryAssignment, assertAssignedArea, deliveryAssignmentCondition, DELIVERY_CAPABILITIES } from './delivery.authorization.js';
 import { db } from '../../shared/db/client.js';
 import { withTransaction } from '../../shared/db/transaction.js';
 import { AppError } from '../../shared/middleware/errorHandler.js';
@@ -22,7 +23,10 @@ import {
 } from '../products/product.service.js';
 import { findProductById, findVariantById } from '../products/product.repository.js';
 import { transactionService } from '../transactions/transaction.service.js';
+import { enqueueInvoiceSync } from '../../shared/jobs/processors/invoiceOutbox.js';
+import { checkDeliveryFingerprint, deliveryFingerprint, lockDeliveryKey } from './delivery.idempotency.js';
 import { findActiveTransactionByRef } from '../transactions/transaction.repository.js';
+import { findActiveSettlementsForDebit } from '../transactions/settlement.repository.js';
 import {
   insertDelivery,
   insertDeliveryItems,
@@ -60,8 +64,7 @@ import {
   listSubscriptionSlots,
   type SubscriptionRow,
 } from '../subscriptions/subscription.repository.js';
-import { deliveries, transactions, users } from '../../shared/db/schema/index.js';
-import { PERMISSIONS } from '../../shared/constants/permissions.js';
+import { deliveries, deliveryCorrectionAudits, deliveryOutcomeReplays, transactions, users, type CorrectionSnapshot } from '../../shared/db/schema/index.js';
 
 type Subscription = SubscriptionRow;
 
@@ -77,6 +80,7 @@ const CHARGEABLE: Record<DeliveryStatus, boolean> = {
 
 const num = (v: string | number | null | undefined): number => (v == null ? 0 : Number(v));
 const money = (v: number): string => round2(v).toFixed(2);
+const deliveryQuantity = (value: number): string => value.toFixed(3);
 
 interface SlotConfig {
   slot: 'morning' | 'evening';
@@ -222,10 +226,14 @@ export async function recordDeliveryOutcome(
   },
   actor: AuthUser,
   tx?: DrizzleTx,
+  instantFingerprint?: string,
 ): Promise<DeliveryOutcomeResult> {
+  const fingerprint = instantFingerprint ?? deliveryFingerprint('outcome', input);
   const run = async (t: DrizzleTx): Promise<DeliveryOutcomeResult> => {
     const capability = input.type === 'instant' ? DELIVERY_CAPABILITIES.instant : DELIVERY_CAPABILITIES.fulfill;
     await assertOperationalActor(tenantId, actor, capability, t);
+    if (input.paymentReceived) await assertCollectionActor(tenantId, actor, t);
+    await lockDeliveryKey(t, tenantId, input.idempotencyKey);
     const actorId = actor.id;
     if (input.referenceType && input.referenceType !== input.type) throw new AppError('Invalid delivery reference type', 422);
     // ---- customer ----
@@ -269,9 +277,12 @@ export async function recordDeliveryOutcome(
     await assertDeliveryAssignment(tenantId, actor, { ...input, deliverySlot: scopeSlot }, t, true);
     // ---- idempotency ----
     if (input.idempotencyKey) {
-      const existing = await findDeliveryByIdempotencyKey(tenantId, input.idempotencyKey, t);
-      if (existing) {
+      const replay = await findDeliveryByIdempotencyKey(tenantId, input.idempotencyKey, t);
+      if (replay) {
+        const existing = replay.delivery;
         await assertDeliveryAssignment(tenantId, actor, existing, t, true);
+        if (existing.status === 'pending') throw new AppError('Delivery key belongs to a pending delivery creation', 409);
+        checkDeliveryFingerprint(replay.fingerprint, fingerprint);
         if (existing.customerId !== input.customerId || existing.type !== input.type ||
             existing.referenceId !== (input.referenceId ?? null) || existing.deliveryDate !== input.deliveryDate ||
             existing.deliverySlot !== (input.deliverySlot ?? null)) {
@@ -314,8 +325,7 @@ export async function recordDeliveryOutcome(
       if (order.userId !== input.customerId) throw new AppError('Order does not belong to this customer', 403);
       orderId = order.id;
       if (order.orderStatus === 'delivered') {
-        if (chargeable) throw new AppError('Delivery outcome already recorded', 409, 'DELIVERY_ALREADY_COMPLETED');
-        await assertCorrectionOrConflict(tenantId, actor, t);
+        throw new AppError('Delivery outcome already recorded', 409, 'DELIVERY_ALREADY_COMPLETED');
       }
       if (order.orderStatus === 'cancelled') throw new AppError('Order is cancelled', 409);
     }
@@ -336,12 +346,25 @@ export async function recordDeliveryOutcome(
     if (existing) {
       await assertDeliveryAssignment(tenantId, actor, existing, t, true);
       if (existing.status !== 'pending') {
-        await assertCorrectionOrConflict(tenantId, actor, t);
+        throw new AppError('Delivery outcome already recorded', 409, 'DELIVERY_ALREADY_COMPLETED');
       }
     }
     if (input.type === 'subscription' && input.referenceId && scopeSlot) {
       const legacy = await findDeliveryBySubscriptionAndDate(tenantId, input.referenceId, input.deliveryDate, scopeSlot, t);
-      if (legacy) await assertCorrectionOrConflict(tenantId, actor, t);
+      if (legacy && legacy.status !== 'pending') {
+        throw new AppError('Delivery outcome already recorded', 409, 'DELIVERY_ALREADY_COMPLETED');
+      }
+    }
+    // A pending delivery may already have an advance attached. A changed
+    // receipt requires financial administration before writing the outcome.
+    const [priorPayment] = existing && chargeable && input.paymentReceived
+      ? await findActiveCreditTransactionsForDelivery(tenantId, 'delivery', existing.id, t)
+      : [];
+    if (priorPayment && input.paymentReceived && (
+      round2(Number(priorPayment.amount)) !== round2(num(input.paymentReceived.amount)) ||
+      priorPayment.paymentMethod !== (input.paymentReceived.paymentMethod ?? 'cash')
+    )) {
+      await assertFinancialAdministrator(tenantId, actor, t);
     }
     // ---- items & price ----
     let rows: Array<{
@@ -529,6 +552,9 @@ export async function recordDeliveryOutcome(
       );
       delivery = created;
     }
+    if (input.idempotencyKey) await t.insert(deliveryOutcomeReplays).values({
+      tenantId, deliveryId: delivery.id, key: input.idempotencyKey, fingerprint,
+    });
 
     const deliveryItemsRows = rows.map((r) => ({
       productId: r.productId,
@@ -652,34 +678,19 @@ export async function recordDeliveryOutcome(
       // ---- delivery-time payment & targeted settlement ----
       if (input.paymentReceived && input.paymentReceived.amount > 0) {
         const payAmount = round2(num(input.paymentReceived.amount));
-        const existingPayments = await findActiveCreditTransactionsForDelivery(
-          tenantId,
-          'delivery',
-          delivery.id,
-          t,
-        );
-
-        let paymentTxn: any = null;
-        if (existingPayments.length > 0) {
-          // If a payment already exists for this delivery:
-          // Check if the amount or method matches. If the payment details were modified,
-          // void the previous payment so the updated payment can be cleanly recorded.
-          const prevPay = existingPayments[0];
-          const prevAmount = round2(Number(prevPay.amount));
-          const newMethod = input.paymentReceived.paymentMethod ?? 'cash';
-          if (prevAmount === payAmount && prevPay.paymentMethod === newMethod) {
-            // Identical payment already recorded (e.g. idempotent retry or same payment retained)
-            paymentTxn = prevPay;
-          } else {
-            // Void previous payment and replace with updated payment
-            await transactionService.voidTransaction(
-              prevPay.id,
-              tenantId,
-              'Delivery payment modified upon re-recording',
-              actorId,
-              t,
-            );
-          }
+        let paymentTxn: typeof priorPayment | undefined = priorPayment;
+        if (priorPayment && (
+          round2(Number(priorPayment.amount)) !== payAmount ||
+          priorPayment.paymentMethod !== (input.paymentReceived.paymentMethod ?? 'cash')
+        )) {
+          await transactionService.voidTransaction(
+            priorPayment.id,
+            tenantId,
+            'Delivery payment modified upon re-recording',
+            actorId,
+            t,
+          );
+          paymentTxn = undefined;
         }
 
         if (!paymentTxn) {
@@ -757,12 +768,14 @@ export async function correctDelivery(
   tenantId: string,
   deliveryId: string,
   input: {
+    items?: Array<{ productId: string; variantId?: string; quantity: number; deliveredQuantity?: number }>;
     status?: DeliveryStatus;
     actualQuantity?: number;
     scheduledQuantity?: number;
     pricePerPacket?: number;
     reason?: string | null;
     notes?: string | null;
+    requestId?: string;
   },
   actor: AuthUser,
   expectedVersion: number,
@@ -785,33 +798,130 @@ export async function correctDelivery(
       throw new AppError('Delivery record version mismatch — concurrent modification', 409);
     }
 
+    if (existing.status === 'pending') {
+      throw new AppError('Record a delivery outcome before correcting it', 409);
+    }
     const oldChargeable = CHARGEABLE[existing.status as DeliveryStatus];
     const existingFull = await findDeliveryWithItems(tenantId, deliveryId, t);
     const existingItems = (existingFull?.items ?? []) as StoredDeliveryItem[];
-    const linkedSub =
-      existing.type === 'subscription' && existing.referenceId
-        ? await findSubscriptionById(tenantId, existing.referenceId, t)
-        : null;
+    const newStatus = input.status ?? (existing.status as DeliveryStatus);
+    if (!existingItems.length && (oldChargeable || CHARGEABLE[newStatus])) {
+      throw new AppError('Delivery has no historical item records. Reconcile its inventory and charge before correcting it.', 409);
+    }
+    if (newStatus === 'pending') throw new AppError('A correction cannot reopen a delivery as pending', 409);
+    const price = input.pricePerPacket ?? num(existing.pricePerPacket);
+    let scheduled = num(input.scheduledQuantity ?? existing.scheduledQuantity);
+    let qty: number;
+    let amount: number;
+    const singleItem = existingFull?.items.length === 1 ? existingFull.items[0] : undefined;
+    const correctedItems: Parameters<typeof insertDeliveryItems>[1] = [];
+    if (input.items !== undefined) {
+      if (!input.items.length || input.pricePerPacket != null || input.actualQuantity != null || input.scheduledQuantity != null) {
+        throw new AppError('Supply a nonempty item list without aggregate quantity or price overrides', 422);
+      }
+      for (const item of input.items) {
+        const delivered = item.deliveredQuantity ?? (newStatus === 'delivered' ? item.quantity : 0);
+        if (!Number.isFinite(item.quantity) || item.quantity <= 0 || !Number.isFinite(delivered) || delivered < 0 || (!CHARGEABLE[newStatus] && delivered > 0)) {
+          throw new AppError('Invalid corrected item quantities', 422);
+        }
+        const variantId = item.variantId ?? null;
+        const product = await findProductById(tenantId, item.productId, t);
+        const variant = variantId ? await findVariantById(tenantId, variantId, t) : null;
+        if (!product?.isAvailable || (variantId && (!variant?.isAvailable || variant.productId !== item.productId))) {
+          throw new AppError('Corrected item is unavailable', 422);
+        }
+        const previous = existingFull?.items.find(row => row.productId === item.productId && row.variantId === variantId);
+        const resolved = await resolveUnitPrice(tenantId, existing.customerId, item.productId, variantId, t);
+        const unitPrice = previous ? num(previous.unitPrice) : resolved.price;
+        const scheduledLine = deliveryQuantity(item.quantity);
+        const deliveredLine = deliveryQuantity(delivered);
+        if (num(scheduledLine) <= 0) throw new AppError('Corrected quantity is below delivery precision', 422);
+        correctedItems.push({
+          productId: item.productId, variantId,
+          productName: previous?.productName ?? resolved.productName,
+          variantLabel: previous?.variantLabel ?? resolved.variantLabel,
+          unit: previous?.unit ?? resolved.unit,
+          quantity: scheduledLine, deliveredQuantity: deliveredLine,
+          unitPrice: money(unitPrice), amount: money(num(deliveredLine) * num(money(unitPrice))),
+          itemStatus: delivered === 0 && CHARGEABLE[newStatus] ? 'failed' : newStatus,
+        });
+      }
+      scheduled = num(deliveryQuantity(correctedItems.reduce((sum, item) => sum + num(item.quantity), 0)));
+      qty = num(deliveryQuantity(correctedItems.reduce((sum, item) => sum + num(item.deliveredQuantity), 0)));
+      amount = round2(correctedItems.reduce((sum, item) => sum + num(item.amount), 0));
+      if (CHARGEABLE[newStatus] && qty <= 0) throw new AppError('Corrected delivery must contain a delivered quantity', 422);
+    } else {
+      if (existingItems.length > 1) throw new AppError('Supply corrected items for a multi-item delivery', 422);
+      scheduled = num(deliveryQuantity(scheduled));
+      qty = num(deliveryQuantity(chargeableQty(newStatus, scheduled, input.actualQuantity ?? num(existing.actualQuantity))));
+      amount = round2(qty * num(money(price)));
+      if (singleItem) correctedItems.push({
+        productId: singleItem.productId, variantId: singleItem.variantId,
+        productName: singleItem.productName, variantLabel: singleItem.variantLabel, unit: singleItem.unit,
+        quantity: deliveryQuantity(scheduled), deliveredQuantity: deliveryQuantity(qty), unitPrice: money(price),
+        amount: money(amount), itemStatus: newStatus,
+      });
+    }
+    if (existing.type === 'order' && correctedItems.length) {
+      if (!existing.referenceId) throw new AppError('Order reservation could not be identified', 409);
+      const reserved = new Map<string, number>();
+      const itemKey = (item: { productId?: string | null; variantId?: string | null }) =>
+        JSON.stringify([item.productId ?? null, item.variantId ?? null]);
+      for (const item of await findOrderItems(existing.referenceId, t)) {
+        const key = itemKey(item);
+        reserved.set(key, (reserved.get(key) ?? 0) + Math.round(num(item.quantity) * 1000));
+      }
+      for (const item of correctedItems) {
+        const key = itemKey(item);
+        const remaining = reserved.get(key);
+        const quantity = Math.round(num(item.quantity) * 1000);
+        if (remaining == null || remaining < quantity || Math.round(num(item.deliveredQuantity) * 1000) > quantity) {
+          throw new AppError('Correction exceeds the order reservation. Use the order workflow to change ordered items.', 409);
+        }
+        reserved.set(key, remaining - quantity);
+      }
+      if ([...reserved.values()].some(quantity => quantity !== 0)) {
+        throw new AppError('Correction changes the order reservation. Keep ordered items and record their delivered quantities.', 409);
+      }
+    }
+    let previousTxnId: string | undefined;
+    let previousSettlements: Awaited<ReturnType<typeof findActiveSettlementsForDebit>> = [];
     if (oldChargeable) {
       const linked = await findActiveTransactionByRef(tenantId, 'delivery', deliveryId, t, 'debit');
       if (linked) {
-        await transactionService.voidTransaction(linked.id, tenantId, 'Delivery corrected', actorId, t);
-        await restoreStockForExistingDelivery(tenantId, existing, existingItems, linkedSub, t);
+        // Freeze the debit before reading allocations. The settlement writer
+        // also locks the debit before attaching a payment.
+        await t.select({ id: transactions.id }).from(transactions)
+          .where(and(eq(transactions.tenantId, tenantId), eq(transactions.id, linked.id))).for('update');
+        previousSettlements = (await findActiveSettlementsForDebit(tenantId, linked.id, t)).sort(
+          (a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id),
+        );
+        await transactionService.voidTransaction(linked.id, tenantId, input.reason?.trim() || 'Delivery corrected', actorId, t, 'correction');
+        previousTxnId = linked.id;
+      } else if (num(existing.totalAmount) > 0) {
+        throw new AppError('Original delivery debit could not be identified', 409);
+      }
+      if (existing.type !== 'order') {
+        for (const item of existingItems) {
+          if (item.deliveredQuantity == null) throw new AppError('Historical delivered quantity is missing', 409);
+          const delivered = num(item.deliveredQuantity);
+          if (delivered <= 0) continue;
+          if (item.variantId) {
+            await incrementVariantStock(tenantId, item.variantId, delivered, t);
+          } else if (!item.productId || (await incrementProductStockRow(tenantId, item.productId, delivered, t)).length === 0) {
+            throw new AppError('Historical stock could not be restored', 409);
+          }
+        }
       }
     }
-
-    const newStatus = input.status ?? (existing.status as DeliveryStatus);
-    const price = input.pricePerPacket ?? num(existing.pricePerPacket);
-    const qty = chargeableQty(newStatus, num(input.scheduledQuantity ?? num(existing.scheduledQuantity)), input.actualQuantity);
-    const amount = round2(qty * price);
 
     const updated = await updateDeliveryOptimistic(
       tenantId,
       deliveryId,
       {
         status: newStatus,
-        scheduledQuantity: money(num(input.scheduledQuantity ?? num(existing.scheduledQuantity))),
-        actualQuantity: qty > 0 ? money(qty) : '0',
+        scheduledQuantity: deliveryQuantity(scheduled),
+        actualQuantity: deliveryQuantity(qty),
         pricePerPacket: money(price),
         totalAmount: money(amount),
         reason: input.reason ?? existing.reason ?? null,
@@ -823,6 +933,11 @@ export async function correctDelivery(
       t,
     );
     if (!updated) throw new AppError('Delivery not found', 404);
+
+    if (correctedItems.length) {
+      await deleteDeliveryItems(deliveryId, t);
+      await insertDeliveryItems(deliveryId, correctedItems, t);
+    }
 
     let transactionId: string | null = null;
     if (CHARGEABLE[newStatus]) {
@@ -841,18 +956,96 @@ export async function correctDelivery(
             description: `Corrected delivery ${existing.deliveryDate}`,
             notes: input.notes ?? null,
             createdById: actorId,
+            items: correctedItems.map((correctedItem, index) => ({
+              description: correctedItem.productName,
+              productId: correctedItem.productId ?? undefined,
+              productName: correctedItem.productName,
+              variantLabel: correctedItem.variantLabel ?? undefined,
+              quantity: num(correctedItem.deliveredQuantity),
+              unit: correctedItem.unit ?? undefined,
+              rate: num(correctedItem.unitPrice),
+              amount: num(correctedItem.amount),
+              referenceType: 'delivery',
+              referenceId: deliveryId,
+              sortOrder: index,
+            })),
           },
           t,
         );
         transactionId = txn.id;
+        if (previousTxnId) {
+          await t.update(transactions).set({ correctsTxnId: previousTxnId, updatedAt: new Date() })
+            .where(and(eq(transactions.tenantId, tenantId), eq(transactions.id, txn.id)));
+        }
       }
-      await decrementCorrectedStock(tenantId, existing, existingItems, linkedSub, qty, t);
+      if (existing.type !== 'order' && correctedItems.length) {
+        for (const item of correctedItems) {
+          const delivered = num(item.deliveredQuantity);
+          if (delivered <= 0) continue;
+          if (item.variantId) {
+            await decrementVariantStock(tenantId, item.variantId, delivered, t);
+          } else if (item.productId) {
+            const updated = await decrementProductStockRow(tenantId, item.productId, delivered, t);
+            if (updated.length === 0) throw new AppError('Insufficient stock for corrected delivery', 409);
+          } else {
+            throw new AppError('Corrected delivery item has no stock reference', 422);
+          }
+        }
+      }
     }
 
+    if (previousTxnId) {
+      let settled = 0;
+      if (transactionId && previousSettlements.length) {
+        const { settlementService } = await import('../transactions/settlement.service.js');
+        for (const allocation of previousSettlements) {
+          const remaining = round2(amount - settled);
+          if (remaining <= 0) break;
+          // Only reapply previously allocated value. Any excess stays unapplied
+          // on the existing credit, as with other targeted settlements.
+          const result = await settlementService.allocateTargeted(
+            tenantId, allocation.settlementTxnId, transactionId, Math.min(remaining, num(allocation.amount)), t,
+            'Reallocated from corrected delivery',
+          );
+          settled = round2(settled + result.totalAllocated);
+        }
+      }
+      const paymentStatus = !CHARGEABLE[newStatus] ? 'failed'
+        : settled <= 0 ? 'pending' : settled >= amount ? 'paid' : 'partially_paid';
+      await t.update(deliveries).set({ paymentStatus }).where(and(eq(deliveries.tenantId, tenantId), eq(deliveries.id, deliveryId)));
+    }
     const found = await findDeliveryWithItems(tenantId, deliveryId, t);
+    if (!found || !existingFull) throw new AppError('Delivery not found', 404);
+    const outboxEventId = previousTxnId || transactionId ? await enqueueInvoiceSync(t, {
+      kind: 'delivery_correction', tenantId, deliveryId, customerId: existing.customerId,
+      originalDebitId: previousTxnId, replacementDebitId: transactionId, effectiveDate: existing.deliveryDate,
+    }) : null;
+    const snapshot = ({ delivery, items }: typeof found): CorrectionSnapshot => ({
+      status: delivery.status, totalAmount: delivery.totalAmount,
+      scheduledQuantity: delivery.scheduledQuantity, actualQuantity: delivery.actualQuantity,
+      items: items.map(({ productId, variantId, quantity, deliveredQuantity, unitPrice, amount, itemStatus }) =>
+        ({ productId, variantId, quantity, deliveredQuantity, unitPrice, amount, itemStatus })),
+    });
+    await t.insert(deliveryCorrectionAudits).values({
+      tenantId, deliveryId, actorId, actorRole: actor.role,
+      previousVersion: existing.version, newVersion: found.delivery.version,
+      reason: input.reason, requestId: input.requestId, before: snapshot(existingFull), after: snapshot(found),
+      originalDebitId: previousTxnId, replacementDebitId: transactionId, outboxEventId,
+    });
     return { delivery: found!.delivery, items: found!.items, transactionId };
   };
   return tx ? await run(tx) : await withTransaction(run);
+}
+
+export async function listDeliveryCorrections(tenantId: string, deliveryId: string, actor: AuthUser) {
+  if (actor.role !== 'admin') throw new AppError('Forbidden', 403);
+  return withTransaction(async tx => {
+    await assertOperationalActor(tenantId, actor, DELIVERY_CAPABILITIES.correct, tx);
+    if (!await findDeliveryById(tenantId, deliveryId, tx)) throw new AppError('Delivery not found', 404);
+    return tx.select().from(deliveryCorrectionAudits).where(and(
+      eq(deliveryCorrectionAudits.tenantId, tenantId), eq(deliveryCorrectionAudits.deliveryId, deliveryId),
+    )).orderBy(sql`${deliveryCorrectionAudits.newVersion} desc`).limit(100);
+  });
 }
 
 /** Reschedule a delivery to a new date/slot (original kept as history). */
@@ -870,6 +1063,8 @@ export async function rescheduleDelivery(
 ) {
   const run = async (t: DrizzleTx) => {
     await assertOperationalActor(tenantId, actor, DELIVERY_CAPABILITIES.reschedule, t);
+    const fingerprint = deliveryFingerprint('reschedule', { deliveryId, ...input });
+    await lockDeliveryKey(t, tenantId, input.idempotencyKey);
     const actorId = actor.id;
     const initial = await findDeliveryById(tenantId, deliveryId, t);
     if (!initial) throw new AppError('Delivery not found', 404);
@@ -886,9 +1081,11 @@ export async function rescheduleDelivery(
     }
     await assertDeliveryAssignment(tenantId, actor, { ...existing, deliveryDate: input.newDeliveryDate, deliverySlot: input.newDeliverySlot ?? null }, t, true);
     if (input.idempotencyKey) {
-      const dup = await findDeliveryByIdempotencyKey(tenantId, input.idempotencyKey, t);
-      if (dup) {
+      const replay = await findDeliveryByIdempotencyKey(tenantId, input.idempotencyKey, t);
+      if (replay) {
+        const dup = replay.delivery;
         await assertDeliveryAssignment(tenantId, actor, dup, t);
+        checkDeliveryFingerprint(replay.fingerprint, fingerprint);
         if (dup.rescheduledFromId !== deliveryId) throw new AppError('Delivery replay does not match requested resource', 409);
         const f = await findDeliveryWithItems(tenantId, dup.id, t);
         return { delivery: f!.delivery, items: f!.items, rescheduled: false };
@@ -919,6 +1116,9 @@ export async function rescheduleDelivery(
       },
       t,
     );
+    if (input.idempotencyKey) await t.insert(deliveryOutcomeReplays).values({
+      tenantId, deliveryId: created.id, key: input.idempotencyKey, fingerprint,
+    });
     const createdFound = await findDeliveryWithItems(tenantId, created.id, t);
     return { delivery: createdFound!.delivery, items: createdFound!.items, rescheduled: true };
   };
@@ -994,82 +1194,99 @@ export async function cancelDelivery(
   return tx ? await run(tx) : await withTransaction(run);
 }
 
+type StandaloneCollectionInput = {
+  amount: number;
+  paymentMethod: string;
+  paymentRef?: string | null;
+  receivedDate?: string | null;
+  description?: string | null;
+  notes?: string | null;
+};
+
+export async function prepareDeliveryCollection(
+  tenantId: string,
+  deliveryId: string,
+  input: StandaloneCollectionInput,
+  actor: AuthUser,
+  t: DrizzleTx,
+  expectedCustomerId?: string,
+) {
+  const delivery = await authorizeDeliveryCollection(tenantId, deliveryId, actor, t);
+  if (expectedCustomerId && delivery.customerId !== expectedCustomerId) {
+    throw new AppError('Delivery customer changed', 409);
+  }
+  const actorId = actor.id;
+  const amount = round2(num(input.amount));
+  if (!(amount > 0)) throw new AppError('Payment amount must be positive', 400);
+
+  const effectiveDate = input.receivedDate ?? toDateOnlyString(istToday());
+
+  const txn = await transactionService.createTransaction(
+    {
+      tenantId,
+      partyType: 'customer',
+      partyId: delivery.customerId,
+      txnType: 'payment',
+      entryType: 'credit',
+      amount,
+      effectiveDate,
+      referenceType: 'delivery',
+      referenceId: deliveryId,
+      paymentMethod: input.paymentMethod as any,
+      paymentRef: input.paymentRef ?? null,
+      receivedDate: effectiveDate,
+      description: input.description ?? `Payment for delivery ${delivery.deliveryDate}`,
+      notes: input.notes ?? null,
+      createdById: actorId,
+    },
+    t,
+  );
+
+  const charges = await findActiveChargeTransactionsForDelivery(tenantId, 'delivery', deliveryId, t);
+  const targetDebit = charges[0];
+  let outstanding = 0;
+  let paymentStatus: DeliveryPaymentStatus = 'partially_paid';
+  if (targetDebit) {
+    const { settlementService } = await import('../transactions/settlement.service.js');
+    await settlementService.allocateTargeted(tenantId, txn.id, targetDebit.id, amount, t);
+    let paidAmount = 0;
+    for (const debit of charges) {
+      const settlement = await settlementService.getDebitSettlementStatus(tenantId, debit.id, t);
+      outstanding = round2(outstanding + settlement.outstandingAmount);
+      paidAmount = round2(paidAmount + settlement.paidAmount);
+    }
+    paymentStatus = outstanding === 0 ? 'paid' : paidAmount > 0 ? 'partially_paid' : 'pending';
+  }
+
+  await updateDeliveryOptimistic(
+    tenantId,
+    deliveryId,
+    { paymentStatus, updatedAt: new Date() },
+    num(delivery.version),
+    t,
+  );
+
+  return { result: { transaction: txn, paymentStatus, outstanding }, deliveryDate: delivery.deliveryDate };
+}
+
+export function refreshDeliveryCollectionInvoice(tenantId: string, customerId: string, effectiveDate: string) {
+  return import('../invoices/invoice.service.js').then(({ syncInvoiceStatusAfterPayment }) =>
+    syncInvoiceStatusAfterPayment(tenantId, customerId, effectiveDate),
+  );
+}
+
 /** Record a payment against a delivery and allocate it to the outstanding charge. */
 export async function recordPaymentAgainstDelivery(
   tenantId: string,
   deliveryId: string,
-  input: {
-    amount: number;
-    paymentMethod: string;
-    paymentRef?: string | null;
-    receivedDate?: string | null;
-    description?: string | null;
-    notes?: string | null;
-  },
+  input: StandaloneCollectionInput,
   actor: AuthUser,
   tx?: DrizzleTx,
 ) {
   const run = async (t: DrizzleTx) => {
-    await assertOperationalActor(tenantId, actor, PERMISSIONS.COLLECTION_RECORD, t);
-    const actorId = actor.id;
-    const delivery = await findDeliveryById(tenantId, deliveryId, t);
-    if (!delivery) throw new AppError('Delivery not found', 404);
-    await assertDeliveryAssignment(tenantId, actor, delivery, t, true);
-    const amount = round2(num(input.amount));
-    if (!(amount > 0)) throw new AppError('Payment amount must be positive', 400);
-
-    const effectiveDate = input.receivedDate ?? toDateOnlyString(istToday());
-
-    const txn = await transactionService.createTransaction(
-      {
-        tenantId,
-        partyType: 'customer',
-        partyId: delivery.customerId,
-        txnType: 'payment',
-        entryType: 'credit',
-        amount,
-        effectiveDate,
-        referenceType: 'delivery',
-        referenceId: deliveryId,
-        paymentMethod: input.paymentMethod as any,
-        paymentRef: input.paymentRef ?? null,
-        receivedDate: effectiveDate,
-        description: input.description ?? `Payment for delivery ${delivery.deliveryDate}`,
-        notes: input.notes ?? null,
-        createdById: actorId,
-      },
-      t,
-    );
-
-    const charges = await findActiveChargeTransactionsForDelivery(tenantId, 'delivery', deliveryId, t);
-    const targetDebit = charges[0];
-    if (targetDebit) {
-      const { settlementService } = await import('../transactions/settlement.service.js');
-      await settlementService.allocateTargeted(tenantId, txn.id, targetDebit.id, amount, t);
-    }
-
-    const credits = await findActiveCreditTransactionsForDelivery(tenantId, 'delivery', deliveryId, t);
-    const totalCharged = charges.reduce((s, c) => s + num(c.amount), 0);
-    const totalCredited = credits.reduce((s, c) => s + num(c.amount), 0);
-    const outstanding = Math.max(0, round2(totalCharged - totalCredited));
-    let paymentStatus: DeliveryPaymentStatus = 'pending';
-    if (totalCharged > 0 && totalCredited >= totalCharged) paymentStatus = 'paid';
-    else if (totalCredited > 0) paymentStatus = 'partially_paid';
-
-    await updateDeliveryOptimistic(
-      tenantId,
-      deliveryId,
-      { paymentStatus, updatedAt: new Date() },
-      num(delivery.version),
-      t,
-    );
-
-    void import('../invoices/invoice.service.js').then((mod) =>
-      (mod as { syncInvoiceStatusAfterPayment?: (a: string, b: string, c?: string) => unknown })
-        .syncInvoiceStatusAfterPayment?.(tenantId, delivery.customerId, effectiveDate),
-    );
-
-    return { transaction: txn, paymentStatus, outstanding };
+    const { result } = await prepareDeliveryCollection(tenantId, deliveryId, input, actor, t);
+    void refreshDeliveryCollectionInvoice(tenantId, result.transaction.partyId!, result.transaction.effectiveDate);
+    return result;
   };
   return tx ? await run(tx) : await withTransaction(run);
 }
@@ -1235,27 +1452,6 @@ async function restoreStockForExistingDelivery(
   }
 }
 
-/** Take stock for a corrected delivery (mirrors restoreStockForExistingDelivery). */
-async function decrementCorrectedStock(
-  tenantId: string,
-  delivery: { type: string },
-  items: StoredDeliveryItem[],
-  sub: SubscriptionRow | null,
-  qty: number,
-  t: DrizzleTx,
-): Promise<void> {
-  if (delivery.type === 'order') return;
-  if (items.length === 1) {
-    await decrementItemStock(tenantId, items[0]!, qty, t);
-  } else if (items.length > 1) {
-    for (const it of items) {
-      await decrementItemStock(tenantId, it, num(it.quantity), t);
-    }
-  } else if (delivery.type === 'subscription') {
-    await decrementStock(tenantId, sub?.variantId ?? null, sub?.productId ?? null, qty, t);
-  }
-}
-
 function scheduledQtyFor(
   type: DeliveryType,
   sub: SubscriptionRow | null,
@@ -1407,6 +1603,9 @@ export async function recordInstantDelivery(
 ): Promise<DeliveryOutcomeResult & { customerId: string }> {
   return withTransaction(async (tx) => {
     await assertOperationalActor(tenantId, actor, DELIVERY_CAPABILITIES.instant, tx);
+    if (input.paymentReceived) await assertCollectionActor(tenantId, actor, tx);
+    const fingerprint = deliveryFingerprint('instant', input);
+    await lockDeliveryKey(tx, tenantId, input.idempotencyKey);
     const actorId = actor.id;
     let newCustomerAreaId: string | null = null;
     if (input.customerId) {
@@ -1415,9 +1614,11 @@ export async function recordInstantDelivery(
       newCustomerAreaId = await assertAssignedArea(tenantId, actor, input.newCustomer.assignedAreaId, tx);
     }
     if (input.idempotencyKey) {
-      const existingDelivery = await findDeliveryByIdempotencyKey(tenantId, input.idempotencyKey, tx);
-      if (existingDelivery) {
+      const replay = await findDeliveryByIdempotencyKey(tenantId, input.idempotencyKey, tx);
+      if (replay) {
+        const existingDelivery = replay.delivery;
         await assertDeliveryAssignment(tenantId, actor, existingDelivery, tx);
+        checkDeliveryFingerprint(replay.fingerprint, fingerprint);
         if (existingDelivery.type !== 'instant' || (input.customerId && existingDelivery.customerId !== input.customerId)) {
           throw new AppError('Delivery replay does not match requested resource', 409);
         }
@@ -1502,6 +1703,7 @@ export async function recordInstantDelivery(
       },
       actor,
       tx,
+      fingerprint,
     );
 
     return { ...result, customerId };

@@ -3,7 +3,7 @@ import { idempotency } from '../../shared/middleware/idempotency.js';
 import type { SQL, SQLWrapper } from 'drizzle-orm';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../../shared/db/client.js';
-import { areas, rolePermissions, users } from '../../shared/db/schema/index.js';
+import { areas, rolePermissions, tenants, users } from '../../shared/db/schema/index.js';
 import { DEFAULT_ROLE_PERMISSIONS, DELIVERY_ROLES, PERMISSIONS, type PermissionKey } from '../../shared/constants/permissions.js';
 import { AppError } from '../../shared/middleware/errorHandler.js';
 import type { AuthUser, DBOrTx, HonoEnv } from '../../shared/types/index.js';
@@ -22,6 +22,7 @@ export async function assertOperationalActor(
     throw new AppError('Forbidden', 403);
   }
   const [account] = await dbOrTx.select({ isActive: users.isActive, role: users.role }).from(users)
+    .innerJoin(tenants, and(eq(tenants.id, users.tenantId), eq(tenants.isActive, true)))
     .where(and(eq(users.id, actor.id), eq(users.tenantId, tenantId), isNull(users.deletedAt)))
     .for('share');
   if (!account?.isActive || account.role !== actor.role) throw new AppError('Forbidden', 403);
@@ -220,11 +221,14 @@ export async function authorizeLegacyOutcome(
 export const operationalReplay = (capability: PermissionKey | 'outcome') =>
   createMiddleware<HonoEnv>(async (c, next) => {
     const actor = c.get('user');
-    const body = c.get('body') as { type?: string } | undefined;
+    const body = c.get('body') as { type?: string; paymentReceived?: unknown } | undefined;
     const permission = capability === 'outcome'
       ? (body?.type === 'instant' ? DELIVERY_CAPABILITIES.instant : DELIVERY_CAPABILITIES.fulfill)
       : capability;
     await assertOperationalActor(actor.tenantId, actor, permission);
+    if (body?.paymentReceived) {
+      await assertOperationalActor(actor.tenantId, actor, PERMISSIONS.COLLECTION_RECORD);
+    }
     let executed = false;
     const replay = await idempotency(c, async () => {
       executed = true;

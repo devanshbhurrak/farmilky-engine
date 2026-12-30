@@ -139,6 +139,110 @@ dbOnly('deliveries – subscription workflow', () => {
     expect(await getBalance(userId)).toBe(60);
     expect(Number(corrected.delivery.totalAmount)).toBe(60);
     expect(Number(corrected.delivery.actualQuantity)).toBe(1);
+    expect(corrected.items).toHaveLength(1);
+    expect(Number(corrected.items[0]?.deliveredQuantity)).toBe(1);
+    expect(Number(corrected.items[0]?.amount)).toBe(60);
+    expect(corrected.items[0]?.itemStatus).toBe('partial');
+  });
+
+  it('replaces the committed item set and debit when adding and removing items', async () => {
+    const { db } = await import('../../shared/db/client.js');
+    const { deliveryCorrectionAudits, invoiceSyncOutbox } = await import('../../shared/db/schema/index.js');
+    const { eq, sql } = await import('drizzle-orm');
+    const { processInvoiceOutboxEvent } = await import('../../shared/jobs/processors/invoiceOutbox.js');
+    const { listDeliveryCorrections } = await import('../../modules/deliveries/delivery.service.js');
+    const history = (deliveryId: string) => db.select().from(deliveryCorrectionAudits)
+      .where(eq(deliveryCorrectionAudits.deliveryId, deliveryId)).orderBy(deliveryCorrectionAudits.newVersion);
+    const { tenantId, adminId, userId, sub, product, variantId } = await createSubDeliveryContext(tenantSlug());
+    const extra = await setupProduct(tenantId, 25);
+    const actor = { id: adminId, tenantId, role: 'admin' as const };
+    const original = await recordDeliveryOutcome(tenantId, {
+      customerId: userId, type: 'subscription', referenceType: 'subscription', referenceId: sub.id,
+      deliveryDate: toDateOnlyString(istToday()), deliverySlot: 'morning', status: 'delivered',
+    }, actor);
+    const added = await correctDelivery(tenantId, original.delivery.id, { items: [
+      { productId: product.id, variantId, quantity: 3 },
+      { productId: extra.product.id, variantId: extra.variantId, quantity: 2 },
+    ] }, actor, Number(original.delivery.version));
+    const committed = await findDeliveryWithItems(tenantId, original.delivery.id);
+    expect(Number(committed?.delivery.totalAmount)).toBe(230);
+    expect(committed?.items.map(item => Number(item.amount)).sort((a, b) => a - b)).toEqual([50, 180]);
+    expect(await getBalance(userId)).toBe(230);
+
+    const replacement = { items: [{ productId: product.id, variantId, quantity: 5 }] };
+    await correctDelivery(tenantId, original.delivery.id, replacement, actor, Number(added.delivery.version));
+    await expect(correctDelivery(tenantId, original.delivery.id, replacement, actor, Number(added.delivery.version)))
+      .rejects.toMatchObject({ status: 409 });
+    const final = await findDeliveryWithItems(tenantId, original.delivery.id);
+    expect(final?.items.map(item => item.productId)).toEqual([product.id]);
+    expect(Number(final?.delivery.totalAmount)).toBe(300);
+    expect(await getBalance(userId)).toBe(300);
+    const audits = await history(original.delivery.id);
+    const events = await db.select().from(invoiceSyncOutbox).where(eq(invoiceSyncOutbox.deliveryId, original.delivery.id));
+    expect(audits).toHaveLength(2);
+    expect(events).toHaveLength(2);
+    expect(audits[0]).toMatchObject({ tenantId, actorId: adminId, previousVersion: original.delivery.version,
+      newVersion: added.delivery.version, originalDebitId: original.transactionId, replacementDebitId: added.transactionId });
+    expect(audits[0].before.items.map(item => Number(item.quantity))).toEqual([2]);
+    expect(audits[1].after.items.map(item => Number(item.quantity))).toEqual([5]);
+    for (const entry of audits) expect(events).toContainEqual(expect.objectContaining({
+      id: entry.outboxEventId, kind: 'delivery_correction', tenantId,
+      originalDebitId: entry.originalDebitId, replacementDebitId: entry.replacementDebitId,
+    }));
+
+    await expect(correctDelivery(tenantId, original.delivery.id, { items: [
+      { productId: product.id, variantId, quantity: 1000 },
+    ] }, actor, Number(final?.delivery.version))).rejects.toMatchObject({ status: 409 });
+    expect(await findDeliveryWithItems(tenantId, original.delivery.id)).toEqual(final);
+    expect(await getBalance(userId)).toBe(300);
+    expect(await history(original.delivery.id)).toEqual(audits);
+    expect(await db.select().from(invoiceSyncOutbox).where(eq(invoiceSyncOutbox.deliveryId, original.delivery.id))).toHaveLength(2);
+    const auditId = audits[0].id;
+    for (const mutation of [
+      sql`update ${deliveryCorrectionAudits} set reason = 'attempted rewrite' where id = ${auditId}`,
+      sql`delete from ${deliveryCorrectionAudits} where id = ${auditId}`,
+      sql`truncate table ${deliveryCorrectionAudits}`,
+    ]) {
+      // Even if the trigger is missing, the probe must never commit a mutation.
+      await expect(db.transaction(async tx => {
+        await tx.execute(mutation).catch((error: { cause?: unknown }) => { throw error.cause ?? error; });
+        throw new Error('Audit mutation unexpectedly succeeded');
+      })).rejects.toThrow('Delivery correction audit records are append-only');
+    }
+    expect(await history(original.delivery.id)).toEqual(audits);
+    const other = await setupTenant(tenantSlug());
+    const otherAdmin = { id: other.admin.id, tenantId: other.tenant.id, role: 'admin' as const };
+    await expect(listDeliveryCorrections(other.tenant.id, original.delivery.id, otherAdmin))
+      .rejects.toMatchObject({ status: 404 });
+    expect(await listDeliveryCorrections(tenantId, original.delivery.id, actor)).toHaveLength(2);
+
+    // Force an overlapping claim using an independent transaction with a row lock.
+    await db.transaction(async tx => {
+      await tx.select({ id: invoiceSyncOutbox.id }).from(invoiceSyncOutbox)
+        .where(eq(invoiceSyncOutbox.id, events[0].id)).for('update');
+      expect(await processInvoiceOutboxEvent(tenantId)).toBe(true);
+      expect(await processInvoiceOutboxEvent(tenantId)).toBe(false);
+    });
+    expect(await processInvoiceOutboxEvent(tenantId)).toBe(true);
+    expect(await processInvoiceOutboxEvent(tenantId)).toBe(false);
+    const completed = await db.select().from(invoiceSyncOutbox).where(eq(invoiceSyncOutbox.deliveryId, original.delivery.id));
+    expect(completed.every(event => event.completedAt && event.attempts === 1)).toBe(true);
+    expect(await getBalance(userId)).toBe(300);
+  });
+
+  it('isolates equal delivery keys across tenants and rejects changed same-tenant requests', async () => {
+    const contexts = await Promise.all([createSubDeliveryContext(tenantSlug()), createSubDeliveryContext(tenantSlug())]);
+    const idempotencyKey = tenantSlug();
+    for (const { tenantId, adminId, userId, sub } of contexts) {
+      const actor = { id: adminId, tenantId, role: 'admin' as const };
+      const request = { customerId: userId, referenceId: sub.id, referenceType: 'subscription' as const,
+        type: 'subscription' as const, deliveryDate: toDateOnlyString(istToday()), deliverySlot: 'morning' as const,
+        status: 'delivered' as const, idempotencyKey };
+      const first = await recordDeliveryOutcome(tenantId, { ...request }, actor);
+      expect((await recordDeliveryOutcome(tenantId, { ...request }, actor)).delivery.id).toBe(first.delivery.id);
+      await expect(recordDeliveryOutcome(tenantId, { ...request, notes: 'changed' }, actor)).rejects.toMatchObject({ status: 409 });
+      expect(await getBalance(userId)).toBe(120);
+    }
   });
 
   it('cancelling a charged delivery reverses the charge', async () => {
@@ -222,6 +326,220 @@ dbOnly('deliveries – reschedule, payment, missed, summary', () => {
     expect(full.outstanding).toBe(0);
     expect(await getBalance(userId)).toBe(0);
   });
+
+  it.each([
+    { name: 'fully paid, lower total', payments: [120], quantity: 1, allocated: 60 },
+    { name: 'partially paid, lower total', payments: [50], quantity: 1, allocated: 50 },
+    { name: 'unpaid', payments: [], quantity: 1, allocated: 0 },
+    { name: 'multiple payments and excess credit', payments: [40, 50], quantity: 1, allocated: 60 },
+    { name: 'higher total', payments: [120], quantity: 3, allocated: 120 },
+    { name: 'higher total with existing unapplied payment', payments: [150], quantity: 3, allocated: 120 },
+  ])('conserves payments across a correction: $name', async ({ payments, quantity, allocated }) => {
+    const { tenantId, adminId, userId, sub } = await createSubDeliveryContext(tenantSlug());
+    const actor = { id: adminId, tenantId, role: 'admin' as const };
+    const deliveryDate = toDateOnlyString(istToday());
+    const original = await recordDeliveryOutcome(tenantId, {
+      type: 'subscription', customerId: userId, referenceType: 'subscription', referenceId: sub.id,
+      deliverySlot: 'morning', status: 'delivered', deliveryDate,
+    }, actor);
+    const paymentIds: string[] = [];
+    for (const amount of payments) {
+      const { transaction } = await recordPaymentAgainstDelivery(tenantId, original.delivery.id, { amount, paymentMethod: 'cash' }, actor);
+      paymentIds.push(transaction.id);
+    }
+    const paid = await findDeliveryWithItems(tenantId, original.delivery.id);
+    const totalPaid = payments.reduce((sum, amount) => sum + amount, 0);
+    const year = Number(deliveryDate.slice(0, 4));
+    const month = Number(deliveryDate.slice(5, 7));
+    if (totalPaid === 90) {
+      const { generateInvoice } = await import('../../shared/services/invoiceService.js');
+      const { invoice } = await generateInvoice(tenantId, userId, month, year, { generatedBy: 'admin', adminId });
+      expect(invoice).toMatchObject({ totalCharges: '120.00', totalPayments: '90.00', netAmountDue: '30.00' });
+    }
+    const correction = { status: quantity > 2 ? 'extra' as const : 'partial' as const, actualQuantity: quantity, reason: 'Fixture correction' };
+    const updated = await correctDelivery(tenantId, original.delivery.id, correction, actor, paid!.delivery.version);
+    const correctedTotal = quantity * 60;
+
+    const { db } = await import('../../shared/db/client.js');
+    const { deliveryCorrectionAudits, invoiceSyncOutbox, transactionSettlements, transactions } = await import('../../shared/db/schema/index.js');
+    const { sumActiveByParty } = await import('../../modules/transactions/transaction.repository.js');
+    const { findActiveCreditTransactionsForDelivery } = await import('../../modules/deliveries/delivery.repository.js');
+    const { eq } = await import('drizzle-orm');
+    const settlements = await db.select().from(transactionSettlements).where(eq(transactionSettlements.tenantId, tenantId));
+    const reversed = settlements.filter(row => row.settledTxnId === original.transactionId);
+    const active = settlements.filter(row => row.status === 'active');
+    expect(reversed).toHaveLength(payments.length);
+    expect(reversed.every(row => row.status === 'reversed')).toBe(true);
+    expect(active.every(row => row.settledTxnId === updated.transactionId && paymentIds.includes(row.settlementTxnId))).toBe(true);
+    expect(active.reduce((sum, row) => sum + Number(row.amount), 0)).toBe(allocated);
+    const actualPayments = await findActiveCreditTransactionsForDelivery(tenantId, 'delivery', original.delivery.id);
+    expect(actualPayments.map(row => row.id).sort()).toEqual([...paymentIds].sort());
+    expect(actualPayments.reduce((sum, payment) => sum + Number(payment.amount) - active
+      .filter(row => row.settlementTxnId === payment.id).reduce((applied, row) => applied + Number(row.amount), 0), 0)).toBe(totalPaid - allocated);
+    expect(updated.delivery.paymentStatus).toBe(allocated === 0 ? 'pending' : allocated === correctedTotal ? 'paid' : 'partially_paid');
+    expect(updated.delivery.version).toBe(paid!.delivery.version + 1);
+    expect(await getBalance(userId)).toBe(correctedTotal - totalPaid);
+    expect(await sumActiveByParty(tenantId, 'customer', userId)).toBe(correctedTotal - totalPaid);
+
+    const ledger = () => db.select().from(transactions).where(eq(transactions.tenantId, tenantId)).orderBy(transactions.id);
+    const entries = await ledger();
+    const oldDebit = entries.find(row => row.id === original.transactionId);
+    expect(oldDebit?.status).toBe('voided');
+    expect(entries.find(row => row.id === oldDebit?.voidedByTxnId)).toMatchObject({ entryType: 'credit', amount: '120.00' });
+    expect(entries.find(row => row.id === updated.transactionId)).toMatchObject({ entryType: 'debit', correctsTxnId: original.transactionId, amount: correctedTotal.toFixed(2) });
+    await expect(correctDelivery(tenantId, original.delivery.id, correction, actor, paid!.delivery.version)).rejects.toMatchObject({ status: 409 });
+    expect(await ledger()).toEqual(entries);
+    expect(await db.select().from(deliveryCorrectionAudits).where(eq(deliveryCorrectionAudits.deliveryId, original.delivery.id))).toHaveLength(1);
+    expect(await db.select().from(invoiceSyncOutbox).where(eq(invoiceSyncOutbox.deliveryId, original.delivery.id))).toHaveLength(1);
+
+    if (totalPaid === 90) {
+      const { Client } = await import('pg');
+      const { processInvoiceOutboxEvent } = await import('../../shared/jobs/processors/invoiceOutbox.js');
+      const { findByPeriod } = await import('../../modules/invoices/invoice.repository.js');
+      const { auditAndReconcileBalances } = await import('../../shared/services/balanceAudit.js');
+      const [event] = await db.select().from(invoiceSyncOutbox).where(eq(invoiceSyncOutbox.deliveryId, original.delivery.id));
+      const claim = new Client({ connectionString: process.env.DATABASE_URL });
+      await claim.connect();
+      try {
+        await claim.query('BEGIN');
+        await claim.query('select id from invoice_sync_outbox where id = $1 for update', [event.id]);
+        expect(await processInvoiceOutboxEvent(tenantId)).toBe(false);
+      } finally {
+        // A disconnected claimant rolls back and releases its row lock.
+        await claim.end();
+      }
+
+      const blocker = new Client({ connectionString: process.env.DATABASE_URL });
+      await blocker.connect();
+      let worker: Promise<boolean> | undefined;
+      const waitStarted = Date.now();
+      try {
+        await blocker.query('BEGIN');
+        const key = JSON.stringify(['invoice-sync', tenantId, userId]);
+        await blocker.query('select pg_advisory_xact_lock(hashtextextended($1, 0))', [key]);
+        const pid = (await blocker.query('select pg_backend_pid() as pid')).rows[0].pid;
+        worker = processInvoiceOutboxEvent(tenantId);
+        let workerWaiting = false;
+        while (!workerWaiting && Date.now() - waitStarted < 5_000) {
+          const { rows: [waiting] } = await blocker.query(
+            'select exists (select 1 from pg_locks where locktype = $2 and not granted and $1 = any(pg_blocking_pids(pid))) as observed',
+            [pid, 'advisory'],
+          );
+          workerWaiting = waiting.observed;
+          if (!workerWaiting) await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        expect(workerWaiting).toBe(true);
+        expect(await processInvoiceOutboxEvent(tenantId)).toBe(false);
+        // Keep the advisory lock held until the worker's real statement timeout.
+        expect(await worker).toBe(true);
+      } finally {
+        await blocker.end();
+        await worker;
+      }
+      const [retry] = await db.select().from(invoiceSyncOutbox).where(eq(invoiceSyncOutbox.id, event.id));
+      expect(retry).toMatchObject({ attempts: 1, completedAt: null, failedAt: null, lastError: 'Invoice refresh failed' });
+      expect(retry.availableAt.getTime() - Date.now()).toBeGreaterThan(50_000);
+      expect(await processInvoiceOutboxEvent(tenantId)).toBe(false);
+      expect(await findByPeriod(tenantId, userId, month, year)).toMatchObject({ netAmountDue: '30.00' });
+      await db.update(invoiceSyncOutbox).set({ availableAt: new Date(0) }).where(eq(invoiceSyncOutbox.id, event.id));
+      expect(await processInvoiceOutboxEvent(tenantId)).toBe(true);
+      const [completed] = await db.select().from(invoiceSyncOutbox).where(eq(invoiceSyncOutbox.id, event.id));
+      expect(completed).toMatchObject({ attempts: 2, completedAt: expect.any(Date), failedAt: null, lastError: null });
+      expect(await processInvoiceOutboxEvent(tenantId)).toBe(false);
+      expect(await findByPeriod(tenantId, userId, month, year)).toMatchObject({
+        totalCharges: '60.00', totalPayments: '90.00', netAmountDue: '-30.00',
+      });
+      expect(await ledger()).toEqual(entries);
+      expect((await auditAndReconcileBalances(tenantId, { repair: false })).driftsFound).toEqual([]);
+    }
+    if (totalPaid === 150) {
+      const followUp = await recordPaymentAgainstDelivery(tenantId, original.delivery.id, { amount: 40, paymentMethod: 'cash' }, actor);
+      expect(followUp).toMatchObject({ paymentStatus: 'partially_paid', outstanding: 20 });
+      expect(await getBalance(userId)).toBe(-10);
+    }
+  }, 45_000);
+
+  it('rolls back a paid correction at each PostgreSQL failure boundary and can retry once', async () => {
+    const { tenantId, adminId, userId, sub, variantId } = await createSubDeliveryContext(tenantSlug());
+    const actor = { id: adminId, tenantId, role: 'admin' as const };
+    const deliveryDate = toDateOnlyString(istToday());
+    const original = await recordDeliveryOutcome(tenantId, {
+      type: 'subscription', customerId: userId, referenceType: 'subscription', referenceId: sub.id,
+      deliverySlot: 'morning', status: 'delivered', deliveryDate,
+    }, actor);
+    const deliveryId = original.delivery.id;
+    await recordPaymentAgainstDelivery(tenantId, deliveryId, { amount: 100, paymentMethod: 'cash' }, actor);
+    const paid = await findDeliveryWithItems(tenantId, deliveryId);
+    const correction = { status: 'partial' as const, actualQuantity: 1, reason: 'Rollback fixture' };
+    const { db } = await import('../../shared/db/client.js');
+    const { sql } = await import('drizzle-orm');
+    const { Client } = await import('pg');
+    const { drizzle } = await import('drizzle-orm/node-postgres');
+    const schema = await import('../../shared/db/schema/index.js');
+    // Read from the normal pool, independently of the connection receiving the fault.
+    const snapshot = async () => (await db.execute(sql`
+      select jsonb_build_object(
+        'delivery', (select to_jsonb(d) from deliveries d where d.id = ${deliveryId}),
+        'items', (select jsonb_agg(i order by i.id) from delivery_items i where i.delivery_id = ${deliveryId}),
+        'ledger', (select jsonb_agg(t order by t.id) from transactions t where t.tenant_id = ${tenantId}),
+        'lines', (select jsonb_agg(i order by i.id) from transaction_items i join transactions t on t.id = i.transaction_id where t.tenant_id = ${tenantId}),
+        'settlements', (select jsonb_agg(s order by s.id) from transaction_settlements s where s.tenant_id = ${tenantId}),
+        'balance', (select account_balance from users where id = ${userId}),
+        'stock', (select stock from product_variants where id = ${variantId}),
+        'audit', (select jsonb_agg(a order by a.id) from delivery_correction_audits a where a.delivery_id = ${deliveryId}),
+        'outbox', (select jsonb_agg(o order by o.id) from invoice_sync_outbox o where o.delivery_id = ${deliveryId})
+      ) as state
+    `)).rows[0].state;
+    const before = await snapshot();
+
+    const boundaries: Array<{ name: string; matches: (text: string, values: unknown[]) => boolean }> = [
+      { name: 'original debit reversal', matches: text => /^update "transactions"/i.test(text) && text.includes('"voided_by_txn_id"') },
+      { name: 'delivery update', matches: text => /^update "deliveries"/i.test(text) },
+      { name: 'replacement debit insertion', matches: (text, values) => /^insert into "transactions"/i.test(text) && values.includes(`Corrected delivery ${deliveryDate}`) },
+      { name: 'allocation transfer', matches: text => /^insert into "transaction_settlements"/i.test(text) },
+      { name: 'outbox insertion', matches: text => /^insert into "invoice_sync_outbox"/i.test(text) },
+      { name: 'audit insertion', matches: text => /^insert into "delivery_correction_audits"/i.test(text) },
+    ];
+    for (const boundary of boundaries) {
+      // The integration guard verified this URL before importing the suite.
+      const client = new Client({ connectionString: process.env.DATABASE_URL });
+      await client.connect();
+      let injected = false;
+      client.query = new Proxy(client.query, {
+        async apply(method, receiver, args) {
+          const result = await Reflect.apply(method, receiver, args);
+          const text = typeof args[0] === 'string' ? args[0] : args[0]?.text ?? '';
+          if (!injected && boundary.matches(text, args[1] ?? [])) {
+            injected = true;
+            // Execute a real PostgreSQL error after the selected write succeeds.
+            await Reflect.apply(method, receiver, ['select 1 / 0']);
+          }
+          return result;
+        },
+      });
+      try {
+        const faultDb = drizzle(client, { schema });
+        const attempt = faultDb.transaction(async tx => {
+          await correctDelivery(tenantId, deliveryId, correction, actor, paid!.delivery.version, tx);
+          throw new Error('Fixture failed to inject a PostgreSQL error');
+        });
+        const failure = await attempt.catch(error => error);
+        expect(injected, boundary.name).toBe(true);
+        expect(failure.cause?.code ?? failure.code, boundary.name).toBe('22012');
+      } finally {
+        await client.end();
+      }
+      expect(await snapshot(), boundary.name).toEqual(before);
+    }
+
+    const results = await Promise.allSettled([
+      correctDelivery(tenantId, deliveryId, correction, actor, paid!.delivery.version),
+      correctDelivery(tenantId, deliveryId, correction, actor, paid!.delivery.version),
+    ]);
+    expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    expect(results.find(result => result.status === 'rejected')).toMatchObject({ reason: { status: 409 } });
+    expect(await snapshot()).toMatchObject({ balance: -40, stock: 99, audit: [expect.any(Object)], outbox: [expect.any(Object)] });
+  }, 60_000);
 
   it('mark-missed flags stale pending deliveries', async () => {
     const slug = tenantSlug();

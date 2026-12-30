@@ -35,26 +35,33 @@ export function initStorage(): void {
  */
 export async function buildApp() {
   validateEnv();
+  logger.info('Startup: connecting to database...');
   await connectDB();
-
-  const permissionBackfill = await backfillRolePermissions();
-  if (permissionBackfill.tenantsUpdated > 0) {
-    logger.info({ ...permissionBackfill }, 'Backfilled role permission defaults');
-  }
+  logger.info('Startup: database connected');
 
   if (env.redisUrl) initCache(new RedisAdapter(env.redisUrl));
   else initCache();
 
   initStorage();
 
+  logger.info('Startup: initializing job queue...');
   const queue = initJobQueue();
   registerProcessors(queue);
   await registerRecurringJobs(queue).catch((err) => logger.error({ err }, 'Failed to register recurring jobs'));
   queue.startWorkers();
+  logger.info('Startup: job queue ready');
 
-  // Idempotent: generate today's manifests for all active tenants.
-  // Runs in the background so the server starts listening immediately.
+  // Idempotent background startup tasks so the server starts listening immediately.
   void (async () => {
+    try {
+      const permissionBackfill = await backfillRolePermissions();
+      if (permissionBackfill.tenantsUpdated > 0) {
+        logger.info({ ...permissionBackfill }, 'Backfilled role permission defaults');
+      }
+    } catch (err) {
+      logger.error({ err }, 'Startup role permission backfill failed');
+    }
+
     try {
       const activeTenants = await db.select({ id: tenants.id }).from(tenants).where(eq(tenants.isActive, true));
       const today = toDateOnlyString(istToday());

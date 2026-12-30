@@ -1,7 +1,17 @@
 node_modules/
 dist/
 .env
-drizzle/
+# Keep the historical migration inputs reproducible on a clean checkout.
+drizzle/*
+!drizzle/000[0-9]_*.sql
+drizzle/0004_delivery_item_outcomes.sql
+drizzle/0005_settlement_reversals.sql
+drizzle/0006_whatsapp_notifications.sql
+drizzle/0007_users_whatsapp_opt_in.sql
+!drizzle/meta/
+drizzle/meta/*
+!drizzle/meta/_journal.json
+!drizzle/meta/000[0-9]_snapshot.json
 *.log
 coverage/
 

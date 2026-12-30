@@ -3,6 +3,7 @@ import { dailyDeliveryProcessor } from './processors/dailyDelivery.js';
 import { endOfDayProcessor } from './processors/endOfDay.js';
 import { monthlyInvoiceProcessor } from './processors/monthlyInvoice.js';
 import { whatsappNotificationProcessor } from './processors/whatsappNotification.js';
+import { invoiceOutboxProcessor } from './processors/invoiceOutbox.js';
 
 function tenantPayload(payload: Record<string, unknown>): { tenantId?: string } {
   return {
@@ -11,6 +12,7 @@ function tenantPayload(payload: Record<string, unknown>): { tenantId?: string } 
 }
 
 export function registerProcessors(adapter: JobQueueAdapter): void {
+  adapter.registerProcessor('invoice-outbox', (payload) => invoiceOutboxProcessor(tenantPayload(payload)));
   adapter.registerProcessor('daily-delivery', (payload) =>
     dailyDeliveryProcessor(tenantPayload(payload)),
   );

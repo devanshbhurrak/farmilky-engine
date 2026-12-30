@@ -137,6 +137,12 @@ export const deliveryIdParamSchema = z.object({ id: uuid });
 export type DeliveryIdParam = z.infer<typeof deliveryIdParamSchema>;
 
 export const correctDeliveryBodySchema = z.object({
+  items: z.array(z.object({
+    productId: uuid,
+    variantId: uuid.optional(),
+    quantity: z.number().finite().positive(),
+    deliveredQuantity: z.number().finite().nonnegative().optional(),
+  })).min(1).optional(),
   status: deliveryStatusSchema.optional(),
   actualQuantity: z.coerce.number().nonnegative().optional(),
   scheduledQuantity: z.coerce.number().nonnegative().optional(),

@@ -1,0 +1,89 @@
+name: A02 PostgreSQL acceptance
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        schema: [clean, upgrade, collision]
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: disposable-ci-bootstrap-only
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Provision marked disposable database
+        env:
+          SERVICE_ID: ${{ job.services.postgres.id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          password=$(openssl rand -hex 24)
+          marker=$(openssl rand -hex 24)
+          database=farmilky_a02_test_ci
+          echo "::add-mask::$password"
+          address=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$SERVICE_ID")
+          docker exec -i "$SERVICE_ID" psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres <<SQL
+          CREATE ROLE farmilky_a02_test LOGIN PASSWORD '$password';
+          CREATE DATABASE $database OWNER farmilky_a02_test;
+          COMMENT ON DATABASE $database IS 'farmilky-a02-disposable:$marker';
+          SQL
+          {
+            echo "FARMILKY_TEST_DATABASE_URL=postgresql://farmilky_a02_test:$password@127.0.0.1:5432/$database"
+            echo "FARMILKY_TEST_DB_MARKER=$marker"
+            echo "FARMILKY_TEST_DB_SERVER_ADDRESS=$address"
+          } >> "$GITHUB_ENV"
+      - name: Verify identity, replay history and validate the forward migration
+        run: npx --no-install tsx scripts/migrations/a02-acceptance.mjs "${{ matrix.schema }}"
+      - name: Typecheck and build
+        if: matrix.schema == 'clean'
+        run: |
+          npx --no-install tsc --noEmit
+          npm run build
+      - name: Full PostgreSQL integration and regression suites
+        if: matrix.schema != 'collision'
+        env:
+          RUN_DB_INTEGRATION_TESTS: 'true'
+        run: |
+          npm test -- --reporter=verbose --reporter=json --outputFile.json=a02-results.json
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readFileSync, readdirSync } from "node:fs";
+            const report = JSON.parse(readFileSync("a02-results.json", "utf8"));
+            const dir = "src/__tests__/integration";
+            const files = readdirSync(dir).filter(file => file.endsWith(".test.ts") && /\bdbOnly\(/.test(readFileSync(`${dir}/${file}`, "utf8")));
+            assert(files.length > 0, "Missing database integration test inventory");
+            for (const file of files) {
+              const suite = report.testResults.find(entry => entry.name.endsWith("/integration/" + file));
+              assert(suite?.assertionResults.some(result => result.status === "passed" && !result.fullName.includes("integration harness")), `Missing executed database coverage: ${file}`);
+            }
+            const deliveries = report.testResults.find(entry => entry.name.endsWith("/integration/deliveries.test.ts"));
+            const passed = deliveries?.assertionResults.filter(result => result.status === "passed") ?? [];
+            assert.equal(passed.filter(result => result.fullName.includes("conserves payments across a correction:")).length, 6,
+              "Paid correction allocation matrix did not execute in full");
+            assert(passed.some(result => result.fullName.includes("rolls back a paid correction at each PostgreSQL failure boundary")),
+              "Paid correction rollback regression did not execute");
+            assert.equal(report.numPendingTests, 0, "Database acceptance must not skip tests");'
+      # GitHub Actions removes the isolated service container and its data after the job.

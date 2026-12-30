@@ -1,9 +1,13 @@
+import { createMiddleware } from 'hono/factory';
+import { authorizeDeliveryCollection } from '../payments/payment.authorization.js';
 import { operationalReplay, DELIVERY_CAPABILITIES } from './delivery.authorization.js';
+import { listDeliveryCorrections } from './delivery.service.js';
+import { ok } from '../../shared/utils/response.js';
 import { Hono } from 'hono';
 import { adminOnly } from '../../shared/middleware/adminOnly.js';
 import { auth } from '../../shared/middleware/auth.js';
 import { deliveryOrAdmin } from '../../shared/middleware/deliveryOrAdmin.js';
-import { idempotency } from '../../shared/middleware/idempotency.js';
+import { unkeyedCollectionReplay } from '../payments/payment.collectionOperation.js';
 import { tenant } from '../../shared/middleware/tenant.js';
 import { validateBody, validateParams, validateQuery } from '../../shared/middleware/validate.js';
 import type { HonoEnv } from '../../shared/types/index.js';
@@ -37,7 +41,20 @@ import {
   unconfirmedDeliveriesQuerySchema,
 } from './delivery.schema.js';
 
+const authorizeCollection = createMiddleware<HonoEnv>(async (c, next) => {
+  const actor = c.get('user');
+  const { id } = c.get('params') as { id: string };
+  await authorizeDeliveryCollection(actor.tenantId, id, actor);
+  await next();
+});
+
 export const deliveryRoutes = new Hono<HonoEnv>();
+
+deliveryRoutes.get('/admin/:id/corrections', auth, tenant, adminOnly, validateParams(deliveryIdParamSchema), async c => {
+  const { id } = c.get('params') as { id: string };
+  const actor = c.get('user');
+  return ok(c, await listDeliveryCorrections(actor.tenantId, id, actor));
+});
 
 // Admin / delivery-staff outcome recording for subscriptions, orders and
 // instant/rush deliveries. Idempotent to prevent duplicate charges on retry.
@@ -120,9 +137,10 @@ deliveryRoutes.post(
   auth,
   tenant,
   deliveryOrAdmin,
-  idempotency,
   validateParams(deliveryIdParamSchema),
   validateBody(recordPaymentBodySchema),
+  authorizeCollection,
+  unkeyedCollectionReplay,
   recordPaymentController,
 );
 

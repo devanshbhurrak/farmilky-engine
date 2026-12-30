@@ -1,3 +1,4 @@
+import { financialAdministrator } from '../payments/payment.authorization.js';
 import { Hono } from 'hono';
 import { adminOnly } from '../../shared/middleware/adminOnly.js';
 import { auth } from '../../shared/middleware/auth.js';
@@ -44,7 +45,7 @@ invoiceRoutes.post(
   '/admin/generate-bulk',
   auth,
   tenant,
-  adminOnly,
+  financialAdministrator,
   validateBody(bulkGenerateSchema),
   bulkGenerateInvoicesController,
 );
@@ -52,7 +53,7 @@ invoiceRoutes.post(
   '/admin/generate/:userId',
   auth,
   tenant,
-  adminOnly,
+  financialAdministrator,
   validateParams(generateUserParamSchema),
   validateBody(generateSingleSchema),
   generateInvoiceAdminController,
@@ -78,7 +79,7 @@ invoiceRoutes.post(
   '/admin/:id/regenerate',
   auth,
   tenant,
-  adminOnly,
+  financialAdministrator,
   validateParams(invoiceIdParamSchema),
   validateBody(regenerateSchema),
   regenerateInvoiceAdminController,
@@ -87,7 +88,7 @@ invoiceRoutes.patch(
   '/admin/:id/status',
   auth,
   tenant,
-  adminOnly,
+  financialAdministrator,
   validateParams(invoiceIdParamSchema),
   validateBody(updateStatusSchema),
   updateInvoiceStatusController,
@@ -96,7 +97,7 @@ invoiceRoutes.post(
   '/admin/:id/send-whatsapp',
   auth,
   tenant,
-  adminOnly,
+  financialAdministrator,
   validateParams(invoiceIdParamSchema),
   sendInvoiceWhatsAppController,
 );

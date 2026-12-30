@@ -1,3 +1,8 @@
+import { round2 } from '../../shared/utils/dateUtils.js';
+import type { PaymentJson } from '../../shared/db/schema/paymentOperations.js';
+import { authorizeDeliveryCollection } from '../payments/payment.authorization.js';
+import { fingerprintPaymentCommand } from '../payments/payment.fingerprint.js';
+import { collectionKey, publicReceipt, receiptSnapshot, runKeyedCollection } from '../payments/payment.collectionOperation.js';
 import type { Context } from 'hono';
 import type { AuthUser } from '../../shared/types/index.js';
 import { AppError } from '../../shared/middleware/errorHandler.js';
@@ -10,7 +15,9 @@ import {
   correctDelivery,
   rescheduleDelivery,
   cancelDelivery,
+  prepareDeliveryCollection,
   recordPaymentAgainstDelivery,
+  refreshDeliveryCollectionInvoice,
   markMissedDeliveries,
   getCustomerDeliverySummary,
   listUnconfirmedDeliveries,
@@ -85,6 +92,7 @@ export const correctDeliveryController = async (c: Context) => {
     reason?: string | null;
     notes?: string | null;
     expectedVersion: number;
+    items?: Parameters<typeof correctDelivery>[2]['items'];
   };
   if (body.expectedVersion == null) {
     return c.json({ success: false, message: 'expectedVersion is required for corrections' }, 422);
@@ -94,6 +102,8 @@ export const correctDeliveryController = async (c: Context) => {
     params.id,
     {
       status: body.status,
+      items: body.items,
+      requestId: c.get('requestId'),
       actualQuantity: body.actualQuantity,
       scheduledQuantity: body.scheduledQuantity,
       pricePerPacket: body.pricePerPacket,
@@ -145,6 +155,50 @@ export const recordPaymentController = async (c: Context) => {
     description?: string | null;
     notes?: string | null;
   };
+  const key = collectionKey(c.req.header('Idempotency-Key'));
+  if (key !== undefined) {
+    const delivery = await authorizeDeliveryCollection(user.tenantId, params.id, user);
+    const command = {
+      deliveryId: delivery.id,
+      customerId: delivery.customerId,
+      amount: round2(body.amount).toFixed(2),
+      paymentMethod: body.paymentMethod,
+      paymentRef: body.paymentRef ?? null,
+      receivedDate: body.receivedDate ?? { default: 'ist-today' },
+      description: body.description ?? { default: 'delivery-description' },
+      notes: body.notes ?? null,
+    };
+    const data = await runKeyedCollection({
+      tenantId: user.tenantId, actorId: user.id, key, operation: 'delivery.collect',
+      resourceType: 'delivery', resourceKey: delivery.id, ...fingerprintPaymentCommand(command),
+    }, 200, async tx => {
+      const current = await authorizeDeliveryCollection(user.tenantId, delivery.id, user, tx);
+      if (current.customerId !== command.customerId) throw new AppError('Delivery customer changed', 409, 'IDEMPOTENCY_KEY_CONFLICT');
+      return true;
+    }, async tx => {
+      const { result, deliveryDate } = await prepareDeliveryCollection(
+        user.tenantId, delivery.id, body, user, tx, command.customerId,
+      );
+      const receipt = result.transaction;
+      return {
+        data: {
+          transaction: receiptSnapshot(receipt), paymentStatus: result.paymentStatus,
+          outstanding: result.outstanding, deliveryDate,
+        },
+        references: { resultTransactionId: receipt.id, resultDeliveryId: delivery.id, resultCustomerId: command.customerId },
+        effects: () => refreshDeliveryCollectionInvoice(user.tenantId, command.customerId, receipt.effectiveDate),
+      };
+    });
+    return ok(c, {
+      transaction: publicReceipt(data.transaction as Record<string, PaymentJson>, {
+        description: body.description ?? `Payment for delivery ${data.deliveryDate}`,
+        notes: command.notes,
+        paymentRef: command.paymentRef,
+      }),
+      paymentStatus: data.paymentStatus,
+      outstanding: data.outstanding,
+    });
+  }
   const result = await recordPaymentAgainstDelivery(
     user.tenantId,
     params.id,

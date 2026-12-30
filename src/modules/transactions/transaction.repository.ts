@@ -6,6 +6,15 @@ import {
 } from '../../shared/db/schema/index.js';
 import type { DBOrTx, DrizzleTx } from '../../shared/types/index.js';
 
+// A voided original is already excluded from active-ledger projections.
+// Its linked counter-entry is for history and cached balance deltas only.
+export const isNotVoidCounterEntry = sql`not exists (
+  select 1 from ${transactions} as original
+  where original.tenant_id = ${transactions.tenantId}
+    and original.voided_by_txn_id = ${transactions.id}
+    and original.status <> 'active'
+)`;
+
 export interface InsertTxnRow {
   tenantId: string;
   txnNumber: string;
@@ -105,7 +114,7 @@ export async function findActiveTransactionByRef(
     eq(transactions.referenceType, referenceType),
     eq(transactions.referenceId, referenceId),
     eq(transactions.status, 'active' as const),
-    sql`NOT EXISTS (SELECT 1 FROM transactions r WHERE r.voided_by_txn_id = transactions.id)`,
+    isNotVoidCounterEntry,
   ];
   if (entryType) {
     conditions.push(eq(transactions.entryType, entryType));
@@ -196,6 +205,7 @@ export async function findActiveByPartyAndPeriod(
         eq(transactions.partyType, partyType),
         eq(transactions.partyId, partyId),
         eq(transactions.status, 'active' as const),
+        isNotVoidCounterEntry,
         gte(transactions.effectiveDate, startDate),
         lte(transactions.effectiveDate, endDate),
       ),
@@ -226,6 +236,7 @@ export async function sumActiveByParty(
         eq(transactions.partyType, partyType),
         eq(transactions.partyId, partyId),
         eq(transactions.status, 'active' as const),
+        isNotVoidCounterEntry,
       ),
     );
   return Number(rows[0]?.total ?? 0);
