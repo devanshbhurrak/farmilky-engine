@@ -40,7 +40,7 @@ new_sqlite_classes = ["SseHub"]
 
 # ...
 [vars]
-ALLOWED_ORIGINS = "https://console.farmilky.workers.dev"
+ALLOWED_ORIGINS = "https://console.farmilky.workers.dev,https://console.farmilky.in"
 BACKEND_URL = "https://engine.farmilky.workers.dev"
 BRAND_PHONE = "9244237975"
 NODE_ENV = "production"
