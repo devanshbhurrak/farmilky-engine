@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, lte, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
 import { db } from '../../shared/db/client.js';
 import {
   transactionItems,
@@ -136,6 +136,18 @@ export async function findItemsByTransactionId(transactionId: string, tx: Drizzl
     .orderBy(transactionItems.sortOrder);
 }
 
+export async function findItemsByTransactionIds(
+  transactionIds: string[],
+  tx: DrizzleTx | DBOrTx = db,
+) {
+  if (transactionIds.length === 0) return [];
+  return tx
+    .select()
+    .from(transactionItems)
+    .where(inArray(transactionItems.transactionId, transactionIds))
+    .orderBy(transactionItems.sortOrder);
+}
+
 export async function updateTransaction(
   id: string,
   tenantId: string,
@@ -168,6 +180,7 @@ export async function findActiveByParty(
     eq(transactions.tenantId, tenantId),
     eq(transactions.partyType, partyType),
     eq(transactions.status, 'active' as const),
+    isNotVoidCounterEntry,
   ];
   if (partyId) conds.push(eq(transactions.partyId, partyId));
   if (filters.startDate) conds.push(gte(transactions.effectiveDate, filters.startDate));
@@ -178,7 +191,7 @@ export async function findActiveByParty(
     .select()
     .from(transactions)
     .where(and(...conds))
-    .orderBy(desc(transactions.effectiveDate), desc(transactions.createdAt))
+    .orderBy(desc(transactions.effectiveDate), desc(transactions.createdAt), desc(transactions.id))
     .limit(pagination.limit)
     .offset(pagination.offset);
   const [{ count }] = await dbOrTx
@@ -210,7 +223,7 @@ export async function findActiveByPartyAndPeriod(
         lte(transactions.effectiveDate, endDate),
       ),
     )
-    .orderBy(desc(transactions.effectiveDate));
+    .orderBy(desc(transactions.effectiveDate), desc(transactions.createdAt), desc(transactions.id));
 }
 
 export async function sumActiveByParty(

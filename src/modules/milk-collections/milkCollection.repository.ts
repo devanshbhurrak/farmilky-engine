@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, lte, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
 import { db } from '../../shared/db/client.js';
 import {
   milkCollections,
@@ -233,6 +233,34 @@ export async function listCollectionHistory(
       avgSnf: agg?.avgSnf != null ? Number(agg.avgSnf) : null,
     },
   };
+}
+
+export async function findCollectionsByIds(
+  tenantId: string,
+  supplierId: string,
+  collectionIds: string[],
+  dbOrTx: DBOrTx = db,
+) {
+  if (collectionIds.length === 0) return [];
+  return (dbOrTx as typeof db)
+    .select({
+      id: milkCollections.id,
+      session: milkCollections.session,
+      actualQty: milkCollections.actualQty,
+      ratePerLiter: milkCollections.ratePerLiter,
+      fatContent: milkCollections.fatContent,
+      snf: milkCollections.snf,
+      status: milkCollections.status,
+      collectionDate: milkCollections.collectionDate,
+    })
+    .from(milkCollections)
+    .where(
+      and(
+        eq(milkCollections.tenantId, tenantId),
+        eq(milkCollections.supplierId, supplierId),
+        inArray(milkCollections.id, collectionIds),
+      ),
+    );
 }
 
 export interface UnsettledItem {

@@ -474,8 +474,8 @@ export async function createSubscription(
     );
     const slotConfig = resolveSlotConfig(input);
     // Row-level quantity is the daily total across slots; per-slot
-    // quantities live on the subscription_slots rows.
-    const qty = round2(slotConfig.reduce((sum, s) => sum + s.qty, 0));
+    // quantities live on the subscription_slots rows. Preserve 3-decimal precision.
+    const qty = Math.round(slotConfig.reduce((sum, s) => sum + s.qty, 0) * 1000) / 1000;
     const total = round2(qty * price);
 
     const sub = await insertSubscription(

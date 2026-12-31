@@ -120,6 +120,20 @@ async function doConfirm(
       description: `Milk collection ${collection.collectionDate} (${collection.session})`,
       notes: params.notes ?? null,
       createdById: adminId,
+      items: [
+        {
+          description: `Milk (${collection.session})`,
+          productName: 'Milk',
+          variantLabel: collection.session === 'morning' ? 'Morning' : 'Evening',
+          quantity: params.actualQty,
+          unit: 'L',
+          rate: params.ratePerLiter,
+          amount,
+          referenceType: 'milk_collection',
+          referenceId: collection.id,
+          sortOrder: 0,
+        },
+      ],
     },
     t,
   );
@@ -314,6 +328,20 @@ export async function updateCollection(
           description: `Milk collection correction ${collection.collectionDate} (${collection.session})`,
           notes: input.notes ?? null,
           createdById: adminId,
+          items: [
+            {
+              description: `Milk (${collection.session})`,
+              productName: 'Milk',
+              variantLabel: collection.session === 'morning' ? 'Morning' : 'Evening',
+              quantity: newQty,
+              unit: 'L',
+              rate: newRate,
+              amount,
+              referenceType: 'milk_collection',
+              referenceId: collection.id,
+              sortOrder: 0,
+            },
+          ],
         },
         t,
       );

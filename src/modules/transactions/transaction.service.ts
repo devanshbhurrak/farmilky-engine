@@ -286,7 +286,14 @@ export class TransactionService {
       await settlementService.reverseSettlementsForTxn(tenantId, txnId, reversal.id, reason, t);
 
       if (original.partyType === 'customer' && original.partyId) {
-        scheduleInvoiceSync(t, tenantId, original.partyId, original.effectiveDate);
+        if (original.referenceType === 'delivery' && original.referenceId && original.entryType === 'debit') {
+          await enqueueInvoiceSync(t, {
+            kind: 'delivery_reversal', tenantId, customerId: original.partyId,
+            deliveryId: original.referenceId, originalDebitId: original.id, effectiveDate: original.effectiveDate,
+          });
+        } else {
+          scheduleInvoiceSync(t, tenantId, original.partyId, original.effectiveDate);
+        }
       }
       return reversal;
     };

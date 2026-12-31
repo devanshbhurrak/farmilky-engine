@@ -1,11 +1,14 @@
+import { and, eq } from 'drizzle-orm';
 import { assertFinancialAdministrator } from '../payments/payment.authorization.js';
 import { db } from '../../shared/db/client.js';
+import { returns } from '../../shared/db/schema/index.js';
 import { withTransaction } from '../../shared/db/transaction.js';
 import { AppError } from '../../shared/middleware/errorHandler.js';
 import type { AuthUser, DBOrTx, DrizzleTx } from '../../shared/types/index.js';
 import { buildMeta, parsePagination } from '../../shared/utils/pagination.js';
 import { istToday, toDateOnlyString } from '../../shared/utils/dateUtils.js';
 import { transactionService } from '../transactions/transaction.service.js';
+import { findActiveTransactionByRef } from '../transactions/transaction.repository.js';
 import { DEFAULT_RETURN_WINDOW_MS, getTenantSettings } from '../tenants/tenant.settings.js';
 import type { CreateReturnInput, ReturnListQuery, UpdateReturnStatusInput } from './return.schema.js';
 import {
@@ -134,6 +137,13 @@ export async function updateStatus(
   let syncDate: string | undefined;
   const run = async (t: DrizzleTx) => {
     await assertFinancialAdministrator(tenantId, admin, t);
+    // Lock the return row before checking/creating refunds so concurrent
+    // approval/completion requests cannot create duplicate active refunds.
+    await t
+      .select({ id: returns.id })
+      .from(returns)
+      .where(and(eq(returns.id, returnId), eq(returns.tenantId, tenantId)))
+      .for('update');
     const ret = await findReturnById(tenantId, returnId, t);
     if (!ret) throw new AppError('Return not found', 404);
     const order = await findOrderById(tenantId, ret.orderId, t);
@@ -154,28 +164,40 @@ export async function updateStatus(
 
     let refundTransaction: any = null;
     if (needsRefund && refundAmount !== undefined) {
-      const effectiveDate = toDateOnlyString(istToday());
-      refundTransaction = await transactionService.createTransaction(
-        {
-          tenantId,
-          partyType: 'customer',
-          partyId: order.userId,
-          txnType: 'return_refund',
-          entryType: 'credit',
-          amount: refundAmount,
-          effectiveDate,
-          referenceType: 'return',
-          referenceId: ret.id,
-          description: `Refund for return ${ret.id} (order ${order.id})`,
-          createdById: adminId,
-        },
+      // Prevent duplicate refunds when transitioning approved → completed.
+      const existingRefund = await findActiveTransactionByRef(
+        tenantId,
+        'return',
+        ret.id,
         t,
+        'credit',
       );
-      // Allocate the refund credit FIFO across open customer debits
-      const { settlementService } = await import('../transactions/settlement.service.js');
-      await settlementService.allocateFifo(tenantId, refundTransaction.id, t);
-      syncUserId = order.userId;
-      syncDate = effectiveDate;
+      if (existingRefund) {
+        refundTransaction = existingRefund;
+      } else {
+        const effectiveDate = toDateOnlyString(istToday());
+        refundTransaction = await transactionService.createTransaction(
+          {
+            tenantId,
+            partyType: 'customer',
+            partyId: order.userId,
+            txnType: 'return_refund',
+            entryType: 'credit',
+            amount: refundAmount,
+            effectiveDate,
+            referenceType: 'return',
+            referenceId: ret.id,
+            description: `Refund for return ${ret.id} (order ${order.id})`,
+            createdById: adminId,
+          },
+          t,
+        );
+        // Allocate the refund credit FIFO across open customer debits
+        const { settlementService } = await import('../transactions/settlement.service.js');
+        await settlementService.allocateFifo(tenantId, refundTransaction.id, t);
+        syncUserId = order.userId;
+        syncDate = effectiveDate;
+      }
     }
 
     const updated = await updateReturnRow(

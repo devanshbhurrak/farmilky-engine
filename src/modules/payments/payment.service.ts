@@ -10,7 +10,13 @@ import type { DBOrTx, DrizzleTx } from '../../shared/types/index.js';
 import { istToday, toDateOnlyString } from '../../shared/utils/dateUtils.js';
 import { buildMeta, parsePagination } from '../../shared/utils/pagination.js';
 import { transactionService, type CreateTxnParams } from '../transactions/transaction.service.js';
-import { updateTransaction } from '../transactions/transaction.repository.js';
+import { findItemsByTransactionIds, updateTransaction } from '../transactions/transaction.repository.js';
+import { findChargeableDeliveryItemsByDeliveryIds } from '../deliveries/delivery.repository.js';
+import {
+  normalizeTxnItem,
+  summarizeItemQuantities,
+  type NormalizedTxnItem,
+} from '../../shared/utils/quantitySummary.js';
 import { settlementService } from '../transactions/settlement.service.js';
 import {
   findPaymentById,
@@ -289,25 +295,109 @@ export async function getCustomerLedger(
   const { startDate, endDate } = monthBounds(query.year, query.month);
   const rows = await listCustomerLedgerForPeriod(tenantId, userId, startDate, endDate, dbOrTx);
 
+  const txnIds = rows.map((r) => r.id);
+  const rawItems = await findItemsByTransactionIds(txnIds, dbOrTx);
+  const itemsByTxnId = new Map<string, NormalizedTxnItem[]>();
+  for (const item of rawItems) {
+    const normalized = normalizeTxnItem(item);
+    const list = itemsByTxnId.get(item.transactionId);
+    if (list) list.push(normalized);
+    else itemsByTxnId.set(item.transactionId, [normalized]);
+  }
+
+  // Fallback for historical delivery debit transactions created before
+  // transaction_items were populated: pull authoritative delivered_quantity
+  // from delivery_items. Guard strictly on entryType === 'debit' and
+  // txnType === 'delivery' so payment/adjustment rows referencing a delivery
+  // can never inherit delivered product items.
+  const missingDeliveryIds = rows
+    .filter(
+      (r) =>
+        r.entryType === 'debit' &&
+        r.txnType === 'delivery' &&
+        r.referenceType === 'delivery' &&
+        r.referenceId &&
+        (itemsByTxnId.get(r.id)?.length ?? 0) === 0,
+    )
+    .map((r) => r.referenceId as string);
+  const uniqueMissingDeliveryIds = [...new Set(missingDeliveryIds)];
+  const fallbackItemsByDeliveryId = new Map<string, NormalizedTxnItem[]>();
+  if (uniqueMissingDeliveryIds.length > 0) {
+    const deliveryItemRows = await findChargeableDeliveryItemsByDeliveryIds(
+      tenantId,
+      userId,
+      uniqueMissingDeliveryIds,
+      dbOrTx,
+    );
+    for (const di of deliveryItemRows) {
+      const normalized = normalizeTxnItem({
+        productId: di.productId,
+        productName: di.productName,
+        variantLabel: di.variantLabel,
+        description: di.productName,
+        quantity: di.deliveredQuantity,
+        unit: di.unit,
+        rate: di.unitPrice,
+        amount: di.amount,
+      });
+      if (normalized.quantity === null || normalized.quantity <= 0) continue;
+      const list = fallbackItemsByDeliveryId.get(di.deliveryId);
+      if (list) list.push(normalized);
+      else fallbackItemsByDeliveryId.set(di.deliveryId, [normalized]);
+    }
+  }
+
   let totalDebit = 0;
   let totalCredit = 0;
-  for (const row of rows) {
+  let deliveryCount = 0;
+  let deliveryCharges = 0;
+  const deliveredItemsForSummary: NormalizedTxnItem[] = [];
+
+  const entries = rows.map((row) => {
     const amount = Number(row.amount);
-    if (!Number.isFinite(amount)) continue;
-    if (row.entryType === 'debit') totalDebit += amount;
-    else totalCredit += amount;
-  }
+    if (Number.isFinite(amount)) {
+      if (row.entryType === 'debit') totalDebit += amount;
+      else totalCredit += amount;
+    }
+
+    const isDeliveryChargeWithFallback =
+      row.entryType === 'debit' &&
+      row.txnType === 'delivery' &&
+      row.referenceType === 'delivery' &&
+      Boolean(row.referenceId);
+    const txnItems =
+      itemsByTxnId.get(row.id) ??
+      (isDeliveryChargeWithFallback ? fallbackItemsByDeliveryId.get(row.referenceId as string) ?? [] : []);
+
+    if (row.entryType === 'debit' && (row.txnType === 'delivery' || row.txnType === 'order')) {
+      deliveryCount += 1;
+      if (Number.isFinite(amount)) deliveryCharges += amount;
+      for (const item of txnItems) {
+        deliveredItemsForSummary.push(item);
+      }
+    }
+
+    return {
+      ...row,
+      items: txnItems,
+    };
+  });
 
   const debit = roundMoney(totalDebit);
   const credit = roundMoney(totalCredit);
+  const { unitTotals, productTotals } = summarizeItemQuantities(deliveredItemsForSummary);
 
   return {
-    entries: rows,
+    entries,
     summary: {
       debit,
       credit,
       net: roundMoney(debit - credit),
       count: rows.length,
+      deliveryCount,
+      deliveryCharges: roundMoney(deliveryCharges),
+      unitTotals,
+      productTotals,
       period: { month: query.month, year: query.year, startDate, endDate },
     },
   };

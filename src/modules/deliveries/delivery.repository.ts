@@ -448,6 +448,40 @@ export async function countDeliveriesForPeriod(
   return Number(rows[0]?.count ?? 0);
 }
 
+export async function findChargeableDeliveryItemsByDeliveryIds(
+  tenantId: string,
+  customerId: string,
+  deliveryIds: string[],
+  dbOrTx: DBOrTx = db,
+) {
+  if (deliveryIds.length === 0) return [];
+  return tx(dbOrTx)
+    .select({
+      deliveryId: deliveryItems.deliveryId,
+      productId: deliveryItems.productId,
+      productName: deliveryItems.productName,
+      variantLabel: deliveryItems.variantLabel,
+      unit: deliveryItems.unit,
+      deliveredQuantity: deliveryItems.deliveredQuantity,
+      unitPrice: deliveryItems.unitPrice,
+      amount: deliveryItems.amount,
+      itemStatus: deliveryItems.itemStatus,
+    })
+    .from(deliveryItems)
+    .innerJoin(deliveries, eq(deliveryItems.deliveryId, deliveries.id))
+    .where(
+      and(
+        eq(deliveries.tenantId, tenantId),
+        eq(deliveries.customerId, customerId),
+        ACTIVE,
+        inArray(deliveries.id, deliveryIds),
+        inArray(deliveries.status, ['delivered', 'partial', 'extra']),
+        inArray(deliveryItems.itemStatus, ['delivered', 'partial', 'extra']),
+      ),
+    )
+    .orderBy(asc(deliveryItems.id));
+}
+
 export async function aggregateCustomerDeliveries(
   tenantId: string,
   customerId: string,
@@ -484,12 +518,12 @@ export async function aggregateCustomerDeliveries(
   for (const r of rows) {
     const amt = Number(r.totalAmount ?? 0);
     totalScheduledQty += Number(r.scheduledQuantity ?? 0);
-    if (r.actualQuantity != null) totalActualQty += Number(r.actualQuantity);
     switch (r.status) {
       case 'delivered':
       case 'partial':
       case 'extra':
         totalCharges += amt;
+        if (r.actualQuantity != null) totalActualQty += Number(r.actualQuantity);
         deliveredCount += 1;
         break;
       case 'missed':

@@ -1,7 +1,17 @@
 import { z } from 'zod';
 import { istToday, toDateOnlyString } from '../../shared/utils/dateUtils.js';
 
-const dateString = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'date must be YYYY-MM-DD');
+function isValidCalendarDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+const dateString = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, 'date must be YYYY-MM-DD')
+  .refine(isValidCalendarDate, 'date must be a valid calendar date');
 const phoneSchema = z.string().regex(/^[6-9]\d{9}$/, 'phone must be a 10-digit Indian mobile number');
 const pincodeSchema = z.string().regex(/^[1-9][0-9]{5}$/, 'pincode must be a valid 6-digit Indian pincode').optional();
 
@@ -102,12 +112,17 @@ export const supplierListQuerySchema = z.object({
   balance: z.enum(['all', 'due', 'clear']).optional(),
 });
 
-export const supplierPassbookQuerySchema = z.object({
-  page: z.string().optional(),
-  limit: z.string().optional(),
-  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-});
+export const supplierPassbookQuerySchema = z
+  .object({
+    page: z.string().optional(),
+    limit: z.string().optional(),
+    startDate: dateString.optional(),
+    endDate: dateString.optional(),
+  })
+  .refine((q) => !q.startDate || !q.endDate || q.startDate <= q.endDate, {
+    message: 'startDate must be on or before endDate',
+    path: ['startDate'],
+  });
 
 export type CreateSupplierInput = z.infer<typeof createSupplierSchema>;
 export type UpdateSupplierInput = z.infer<typeof updateSupplierSchema>;

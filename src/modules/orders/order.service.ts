@@ -7,7 +7,7 @@ import { assertSubscriptionRequester } from '../subscriptions/subscription.servi
 import { withTransaction } from '../../shared/db/transaction.js';
 import { AppError } from '../../shared/middleware/errorHandler.js';
 import type { AuthUser, DBOrTx, DrizzleTx } from '../../shared/types/index.js';
-import { round2, toDateOnlyString } from '../../shared/utils/dateUtils.js';
+import { istToday, round2, toDateOnlyString } from '../../shared/utils/dateUtils.js';
 import { clearCartItems, findCartByUser, findCartItems } from '../cart/cart.repository.js';
 import { findProductById, findVariantById } from '../products/product.repository.js';
 import {
@@ -178,7 +178,7 @@ export async function createOrderFromCart(
       })),
       t,
     );
-    const today = toDateOnlyString(new Date());
+    const today = toDateOnlyString(istToday());
     const order = await insertOrder(
       tenantId,
       {
@@ -214,7 +214,7 @@ export async function createAdminOrder(
   const run = async (t: DBOrTx) => {
     const areaId = await resolveAreaId(tenantId, input.address?.pincode, t);
     const { rows, total } = await prepareItemsAndDecrementStock(tenantId, input.userId, input.items, t);
-    const today = toDateOnlyString(new Date());
+    const today = toDateOnlyString(istToday());
     const order = await insertOrder(
       tenantId,
       {
@@ -284,7 +284,7 @@ export async function recordDeliveryOutcome(
     const order = await findOrderById(tenantId, orderId, t);
     if (!order) throw new AppError('Order not found', 404);
     // Manifests carry their own date (possibly backdated); default to today.
-    const attemptDate = input.attemptDate ?? toDateOnlyString(new Date());
+    const attemptDate = input.attemptDate ?? toDateOnlyString(istToday());
     const effectiveDate = input.effectiveDate ?? attemptDate;
     const actorId = await authorizeLegacyOutcome(tenantId, actor, {
       customerId: order.userId, type: 'order', referenceId: orderId,
@@ -316,6 +316,7 @@ export async function recordDeliveryOutcome(
       if (!next) throw new AppError('Order not found', 404);
       updated = next;
       if (Number(order.totalAmount) > 0) {
+        const orderLines = await findOrderItems(orderId, t);
         await transactionService.createTransaction(
           {
             tenantId,
@@ -329,6 +330,19 @@ export async function recordDeliveryOutcome(
             referenceId: orderId,
             description: `Order ${orderId}`,
             createdById: actorId,
+            items: orderLines.map((it, i) => ({
+              description: it.productName,
+              productId: it.productId ?? undefined,
+              productName: it.productName,
+              variantLabel: it.variantLabel ?? undefined,
+              quantity: Number(it.quantity),
+              unit: it.unit ?? undefined,
+              rate: Number(it.unitPrice),
+              amount: round2(Number(it.quantity) * Number(it.unitPrice)),
+              referenceType: 'order',
+              referenceId: orderId,
+              sortOrder: i,
+            })),
           },
           t,
         );
@@ -349,10 +363,10 @@ export async function createInstantDelivery(
   const run = async (t: DrizzleTx) => {
     await assertSubscriptionRequester(tenantId, actor, t, true);
     const adminId = actor.id;
-    await assertDeliveryAssignment(tenantId, actor, { customerId: input.userId, type: 'instant', deliveryDate: toDateOnlyString(new Date()) }, t, true);
+    await assertDeliveryAssignment(tenantId, actor, { customerId: input.userId, type: 'instant', deliveryDate: toDateOnlyString(istToday()) }, t, true);
     const areaId = await resolveAreaId(tenantId, input.address?.pincode, t);
     const { rows, total } = await prepareItemsAndDecrementStock(tenantId, input.userId, input.items, t);
-    const today = toDateOnlyString(new Date());
+    const today = toDateOnlyString(istToday());
     const order = await insertOrder(
       tenantId,
       {
@@ -392,6 +406,19 @@ export async function createInstantDelivery(
           referenceId: order.id,
           description: `Order ${order.id}`,
           createdById: adminId,
+          items: items.map((it, i) => ({
+            description: it.productName,
+            productId: it.productId ?? undefined,
+            productName: it.productName,
+            variantLabel: it.variantLabel ?? undefined,
+            quantity: Number(it.quantity),
+            unit: it.unit ?? undefined,
+            rate: Number(it.unitPrice),
+            amount: round2(Number(it.quantity) * Number(it.unitPrice)),
+            referenceType: 'order',
+            referenceId: order.id,
+            sortOrder: i,
+          })),
         },
         t,
       );
@@ -422,7 +449,7 @@ export async function updateOrderAdmin(
     await lockReferenceRow(tenantId, 'order', orderId, t);
     const order = await findOrderById(tenantId, orderId, t);
     if (!order) throw new AppError('Order not found', 404);
-    await assertDeliveryAssignment(tenantId, actor, { customerId: order.userId, type: 'order', referenceId: orderId, deliveryDate: order.deliveryDate ?? toDateOnlyString(new Date()), deliverySlot: order.deliverySlot }, t, true);
+    await assertDeliveryAssignment(tenantId, actor, { customerId: order.userId, type: 'order', referenceId: orderId, deliveryDate: order.deliveryDate ?? toDateOnlyString(istToday()), deliverySlot: order.deliverySlot }, t, true);
     if (!admin && order.orderStatus === 'cancelled') throw new AppError('Order is cancelled', 409);
     const actorId = actor.id;
     let syncUserId: string | null = null;
@@ -465,7 +492,7 @@ export async function updateOrderAdmin(
             t,
           );
           syncUserId = order.userId;
-          syncDate = order.deliveryDate ?? toDateOnlyString(new Date());
+          syncDate = order.deliveryDate ?? toDateOnlyString(istToday());
         } else if (order.orderStatus !== 'placed' && order.orderStatus !== 'confirmed') {
           throw new AppError('Only placed, confirmed, or delivered orders can be cancelled', 409);
         }
@@ -480,10 +507,11 @@ export async function updateOrderAdmin(
         if (!hasDelivered) {
           await insertDeliveryAttempt(
             order.id,
-            { attemptDate: toDateOnlyString(new Date()), status: 'delivered', handledById: actorId },
+            { attemptDate: toDateOnlyString(istToday()), status: 'delivered', handledById: actorId },
             t,
           );
           if (Number(order.totalAmount) > 0) {
+            const orderLines = await findOrderItems(orderId, t);
             await transactionService.createTransaction(
               {
                 tenantId,
@@ -492,16 +520,29 @@ export async function updateOrderAdmin(
                 txnType: 'order',
                 entryType: 'debit',
                 amount: Number(order.totalAmount),
-                effectiveDate: toDateOnlyString(new Date()),
+                effectiveDate: toDateOnlyString(istToday()),
                 referenceType: 'order',
                 referenceId: orderId,
                 description: `Order ${orderId}`,
                 createdById: actorId,
+                items: orderLines.map((it, i) => ({
+                  description: it.productName,
+                  productId: it.productId ?? undefined,
+                  productName: it.productName,
+                  variantLabel: it.variantLabel ?? undefined,
+                  quantity: Number(it.quantity),
+                  unit: it.unit ?? undefined,
+                  rate: Number(it.unitPrice),
+                  amount: round2(Number(it.quantity) * Number(it.unitPrice)),
+                  referenceType: 'order',
+                  referenceId: orderId,
+                  sortOrder: i,
+                })),
               },
               t,
             );
             syncUserId = order.userId;
-            syncDate = toDateOnlyString(new Date());
+            syncDate = toDateOnlyString(istToday());
           }
         }
       } else {

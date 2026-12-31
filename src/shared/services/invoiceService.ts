@@ -14,6 +14,7 @@ import {
 import type { DBOrTx } from '../types/index.js';
 import { generateInvoiceNumber } from '../utils/invoiceNumber.js';
 import { istToday, round2, toDateOnlyString } from '../utils/dateUtils.js';
+import { normalizeUnit } from '../utils/quantitySummary.js';
 import { logger } from '../utils/logger.js';
 import { env } from '../config/env.js';
 import { AppError } from '../middleware/errorHandler.js';
@@ -92,7 +93,7 @@ interface Totals {
 
 // The active-ledger query excludes voided originals and their counter-entries.
 // Unlinked credits and debits are bucketed by their actual transaction type.
-function computeTotals(
+export function computeTotals(
   txns: Array<{ txnType: string; entryType: string; amount: string | number | unknown }>,
 ): Totals {
   let chargeDebits = 0;
@@ -161,11 +162,26 @@ export function netPayable(parts: {
   );
 }
 
-function buildProductSummary(
+export function buildProductSummary(
   items: TransactionItem[],
   totalPayments: number,
   settlementsMap?: Map<string, number>,
 ): invoiceRepo.InvoiceSummaryInput[] {
+  const txnItemTotals = new Map<string, number>();
+  const txnItemCounts = new Map<string, number>();
+  for (const it of items) {
+    if (!it.transactionId) continue;
+    txnItemTotals.set(it.transactionId, (txnItemTotals.get(it.transactionId) ?? 0) + Number(it.amount ?? 0));
+    txnItemCounts.set(it.transactionId, (txnItemCounts.get(it.transactionId) ?? 0) + 1);
+  }
+  const txnSettledRemaining = new Map<string, number>();
+  const txnSeenCounts = new Map<string, number>();
+  if (settlementsMap) {
+    for (const [txnId, settled] of settlementsMap.entries()) {
+      txnSettledRemaining.set(txnId, round2(settled));
+    }
+  }
+
   const grouped = new Map<
     string,
     {
@@ -182,12 +198,13 @@ function buildProductSummary(
   for (const it of items) {
     const name = it.productName ?? 'Product';
     const variant = it.variantLabel ?? '';
-    const key = `${it.productId ?? ''}|${name}|${variant}`;
+    const unit = normalizeUnit(it.unit);
+    const key = `${it.productId ?? ''}|${name}|${variant}|${unit ?? ''}`;
     const acc = grouped.get(key) ?? {
       productId: it.productId ?? null,
       productName: name,
       variantLabel: variant,
-      unit: it.unit ?? null,
+      unit,
       totalQuantity: 0,
       totalAmount: 0,
       settledAmount: 0,
@@ -196,7 +213,20 @@ function buildProductSummary(
     const lineAmt = Number(it.amount ?? 0);
     acc.totalAmount += lineAmt;
     if (settlementsMap && it.transactionId) {
-      acc.settledAmount += settlementsMap.get(it.transactionId) ?? 0;
+      const txnTotal = txnItemTotals.get(it.transactionId) ?? 0;
+      const totalCount = txnItemCounts.get(it.transactionId) ?? 0;
+      const seen = (txnSeenCounts.get(it.transactionId) ?? 0) + 1;
+      txnSeenCounts.set(it.transactionId, seen);
+      const remaining = txnSettledRemaining.get(it.transactionId) ?? 0;
+      const txnSettled = settlementsMap.get(it.transactionId) ?? 0;
+      const lineSettled =
+        txnTotal <= 0
+          ? 0
+          : seen === totalCount
+            ? remaining
+            : round2(txnSettled * (lineAmt / txnTotal));
+      txnSettledRemaining.set(it.transactionId, round2(remaining - lineSettled));
+      acc.settledAmount += lineSettled;
     }
     if (!acc.unit && it.unit) acc.unit = it.unit;
     if (!acc.productId && it.productId) acc.productId = it.productId;
@@ -276,9 +306,20 @@ export async function generateInvoice(
       throw new AppError('billingCutoffDate must fall within the billing month', 400);
     }
 
+    // Share the same per-customer advisory lock key as invoiceOutboxProcessor
+    // so invoice generation, regeneration, and outbox refreshes serialize cleanly.
+    const lockKey = JSON.stringify(['invoice-sync', tenantId, userId]);
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
+
     const existing = await invoiceRepo.findByPeriod(tenantId, userId, month, year, tx);
     if (existing && !force) {
       return { invoice: existing, action: 'skipped' as const };
+    }
+    if (existing && force && existing.status !== 'draft') {
+      throw new AppError(
+        `Cannot regenerate an issued or ${existing.status} invoice. Void it explicitly with a reason or record an adjustment.`,
+        409,
+      );
     }
 
     const custRows = await tx
@@ -343,7 +384,7 @@ export async function generateInvoice(
       .sort((a, b) => String(a.entryDate ?? '').localeCompare(String(b.entryDate ?? '')));
 
     const { findSettlementSummaryForDebits } = await import('../../modules/transactions/settlement.repository.js');
-    const settlementsMap = await findSettlementSummaryForDebits(tenantId, chargeIds, tx);
+    const settlementsMap = await findSettlementSummaryForDebits(tenantId, chargeIds, tx as DrizzleTx);
     const summary = buildProductSummary(deliveryItems, totalPayments, settlementsMap);
 
     // Only auto-mark paid when money actually covers the bill (or an
@@ -573,6 +614,55 @@ export async function refreshInvoiceFromLedger(
   }
 
   await invoiceRepo.updateInvoice(tenantId, invoice.id, patch, tx);
+
+  // Keep draft invoice line items and product summaries synchronized with the
+  // ledger (e.g. after delivery corrections). Invoices that are already issued,
+  // paid, or transitioning to paid/partially_paid via this refresh retain their
+  // original snapshot lines for auditability.
+  const nextStatus = patch.status ?? invoice.status;
+  if (invoice.status === 'draft' && nextStatus === 'draft') {
+    const chargeIds = txns
+      .filter((t) => t.txnType === 'delivery' || t.txnType === 'order')
+      .map((t) => t.id);
+    let detailItems: TransactionItem[] = [];
+    if (chargeIds.length > 0) {
+      detailItems = await (tx as typeof db)
+        .select()
+        .from(transactionItems)
+        .where(inArray(transactionItems.transactionId, chargeIds));
+    }
+    const itemsByTxn = new Map<string, TransactionItem[]>();
+    for (const it of detailItems) {
+      const list = itemsByTxn.get(it.transactionId) ?? [];
+      list.push(it);
+      itemsByTxn.set(it.transactionId, list);
+    }
+    const lineItems: invoiceRepo.InvoiceLineItemInput[] = txns
+      .map((t) => {
+        const items = itemsByTxn.get(t.id) ?? [];
+        const single = items.length === 1 ? items[0]! : undefined;
+        return {
+          entryDate: t.effectiveDate,
+          description: t.description,
+          category: mapLineCategory(t.txnType),
+          referenceId: t.referenceId,
+          referenceType: t.referenceType,
+          quantity: single?.quantity ?? null,
+          unitPrice: single?.rate ?? null,
+          amount: Math.abs(Number(t.amount)).toFixed(2),
+          productName: single?.productName ?? null,
+          variantLabel: single?.variantLabel ?? null,
+          unit: single?.unit ?? null,
+          entryType: t.entryType as 'debit' | 'credit',
+        };
+      })
+      .sort((a, b) => String(a.entryDate ?? '').localeCompare(String(b.entryDate ?? '')));
+
+    const { findSettlementSummaryForDebits } = await import('../../modules/transactions/settlement.repository.js');
+    const settlementsMap = await findSettlementSummaryForDebits(tenantId, chargeIds, tx as DrizzleTx);
+    const summary = buildProductSummary(detailItems, totalPayments, settlementsMap);
+    await invoiceRepo.replaceLineItemsAndSummary(invoice.id, lineItems, summary, tx);
+  }
 }
 
 /**

@@ -5,12 +5,14 @@ import { AppError } from '../../shared/middleware/errorHandler.js';
 import type { DBOrTx, DrizzleTx } from '../../shared/types/index.js';
 import { istToday, round2, toDateOnlyString } from '../../shared/utils/dateUtils.js';
 import { buildMeta, parsePagination } from '../../shared/utils/pagination.js';
-import { findActiveByParty } from '../transactions/transaction.repository.js';
+import { findActiveByParty, findItemsByTransactionIds } from '../transactions/transaction.repository.js';
 import { transactionService } from '../transactions/transaction.service.js';
 import {
+  findCollectionsByIds,
   listConfirmedUnsettled as listUnsettledCollections,
   unsettledRemaining,
 } from '../milk-collections/milkCollection.repository.js';
+import { normalizeTxnItem, type NormalizedTxnItem } from '../../shared/utils/quantitySummary.js';
 import {
   countConfirmedUnsettled,
   findSupplierById,
@@ -232,7 +234,77 @@ export async function getSupplierPassbook(
     { limit, offset },
     dbOrTx,
   );
-  return { rows, meta: buildMeta(total, page, limit) };
+
+  const txnIds = rows.map((r) => r.id);
+  const collectionIds = [
+    ...new Set(
+      rows
+        .filter((r) => r.txnType === 'milk_collection' && r.referenceId)
+        .map((r) => r.referenceId as string),
+    ),
+  ];
+
+  const [rawItems, collectionRows] = await Promise.all([
+    findItemsByTransactionIds(txnIds, dbOrTx),
+    findCollectionsByIds(tenantId, supplierId, collectionIds, dbOrTx),
+  ]);
+
+  const itemsByTxnId = new Map<string, NormalizedTxnItem[]>();
+  for (const item of rawItems) {
+    const normalized = normalizeTxnItem(item);
+    const list = itemsByTxnId.get(item.transactionId);
+    if (list) list.push(normalized);
+    else itemsByTxnId.set(item.transactionId, [normalized]);
+  }
+
+  const collectionById = new Map(collectionRows.map((c) => [c.id, c]));
+
+  const enrichedRows = rows.map((row) => {
+    const collection = row.referenceId ? collectionById.get(row.referenceId) : undefined;
+    let items = itemsByTxnId.get(row.id) ?? [];
+
+    // Authoritative milk collection quantity always comes from actualQty
+    // on the confirmed collection row, never expectedQty.
+    if (row.txnType === 'milk_collection' && collection && collection.status === 'confirmed') {
+      const actualQty = collection.actualQty !== null ? Number(collection.actualQty) : null;
+      const ratePerLiter = Number(collection.ratePerLiter ?? 0);
+      const sessionLabel = collection.session === 'morning' ? 'Morning' : 'Evening';
+      if (actualQty !== null && Number.isFinite(actualQty) && actualQty > 0) {
+        items = [
+          normalizeTxnItem({
+            productName: 'Milk',
+            variantLabel: sessionLabel,
+            description: `Milk (${collection.session})`,
+            quantity: actualQty,
+            unit: 'L',
+            rate: ratePerLiter,
+            amount: row.amount,
+          }),
+        ];
+      }
+      return {
+        ...row,
+        items,
+        collectionMeta: {
+          session: collection.session,
+          actualQty: actualQty !== null && Number.isFinite(actualQty) ? actualQty : null,
+          unit: 'L' as const,
+          ratePerLiter: Number.isFinite(ratePerLiter) ? ratePerLiter : null,
+          fatContent: collection.fatContent !== null ? Number(collection.fatContent) : null,
+          snf: collection.snf !== null ? Number(collection.snf) : null,
+          status: collection.status,
+        },
+      };
+    }
+
+    return {
+      ...row,
+      items,
+      collectionMeta: null,
+    };
+  });
+
+  return { rows: enrichedRows, meta: buildMeta(total, page, limit) };
 }
 
 export async function createSupplierAdjustment(

@@ -2,7 +2,7 @@ import { db } from '../../shared/db/client.js';
 import { withTransaction } from '../../shared/db/transaction.js';
 import { AppError } from '../../shared/middleware/errorHandler.js';
 import type { DBOrTx, DrizzleTx } from '../../shared/types/index.js';
-import { toDateOnlyString } from '../../shared/utils/dateUtils.js';
+import { istToday, toDateOnlyString } from '../../shared/utils/dateUtils.js';
 import { deleteImageByUrl, isR2Url } from '../../shared/storage/r2.js';
 import { productVariants } from '../../shared/db/schema/index.js';
 import { and, eq } from 'drizzle-orm';
@@ -288,7 +288,7 @@ export async function resolvePrice(
   if (!variant) throw new AppError('Product variant not found', 404);
 
   if (userId) {
-    const today = toDateOnlyString(new Date());
+    const today = toDateOnlyString(istToday());
     const custom = await findApplicableCustomerPrice(
       tenantId,
       userId,

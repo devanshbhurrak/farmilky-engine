@@ -78,6 +78,17 @@ const CHARGEABLE: Record<DeliveryStatus, boolean> = {
   pending: false,
 };
 
+/**
+ * Whether an existing delivery outcome had a debit/stock effect that must be
+ * reversed before recording a replacement outcome (regardless of whether the
+ * new outcome is chargeable or non-chargeable).
+ */
+export function shouldReverseExistingDelivery(
+  existing: { status: string } | null | undefined,
+): boolean {
+  return Boolean(existing && CHARGEABLE[existing.status as DeliveryStatus]);
+}
+
 const num = (v: string | number | null | undefined): number => (v == null ? 0 : Number(v));
 const money = (v: number): string => round2(v).toFixed(2);
 const deliveryQuantity = (value: number): string => value.toFixed(3);
@@ -463,11 +474,24 @@ export async function recordDeliveryOutcome(
     } else if (input.type === 'order' && rows.length > 0) {
       // Order lines were resolved from the order itself. Charge for what was
       // actually delivered instead of zero (scheduledQuantity is not set for
-      // order deliveries). Partial orders are charged pro-rata.
+      // order deliveries). Partial/extra multi-item orders require explicit
+      // per-item outcomes so line quantities cannot silently fall back to ordered qty.
+      if (rows.length > 1 && (input.status === 'partial' || input.status === 'extra')) {
+        throw new AppError(
+          'Supply per-item deliveredQuantity for partial or extra multi-item order deliveries',
+          422,
+        );
+      }
       const orderedQty = rows.reduce((acc, r) => acc + r.quantity, 0);
       finalQty = chargeableQty(input.status, num(input.scheduledQuantity ?? orderedQty), input.actualQuantity);
       const orderedAmount = round2(rows.reduce((acc, r) => acc + r.amount, 0));
       finalAmount = orderedQty > 0 ? round2((orderedAmount * finalQty) / orderedQty) : 0;
+      if (rows.length > 1) {
+        for (const r of rows) {
+          r.deliveredQuantity = input.status === 'delivered' ? r.quantity : 0;
+          if (!chargeable) r.amount = 0;
+        }
+      }
     } else {
       finalQty = chargeableQty(input.status, num(input.scheduledQuantity ?? scheduledQty), input.actualQuantity);
       finalAmount = round2(finalQty * resolvedPrice);
@@ -477,12 +501,17 @@ export async function recordDeliveryOutcome(
       rows[0].amount = finalAmount;
       rows[0].deliveredQuantity = finalQty;
     }
-    if (input.scheduledQuantity == null) input.scheduledQuantity = finalQty || scheduledQty;
+    if (input.scheduledQuantity == null) {
+      input.scheduledQuantity =
+        input.type === 'instant' && rows.length === 1
+          ? rows[0].quantity
+          : (finalQty || scheduledQty);
+    }
 
     // ---- re-record: reverse old ledger + stock ----
     let previousTxnId: string | null = null;
     let ledgerChanged = false;
-    if (existing && chargeable && CHARGEABLE[existing.status as DeliveryStatus]) {
+    if (existing && shouldReverseExistingDelivery(existing)) {
       const linked = await findActiveTransactionByRef(tenantId, 'delivery', existing.id, t, 'debit');
       if (linked) {
         await transactionService.voidTransaction(linked.id, tenantId, 'Delivery outcome re-recorded', actorId, t);
@@ -507,8 +536,8 @@ export async function recordDeliveryOutcome(
         existing.id,
         {
           status: input.status,
-          scheduledQuantity: money(num(input.scheduledQuantity ?? 0)),
-          actualQuantity: finalQty > 0 ? money(finalQty) : '0',
+          scheduledQuantity: deliveryQuantity(num(input.scheduledQuantity ?? 0)),
+          actualQuantity: finalQty > 0 ? deliveryQuantity(finalQty) : '0',
           pricePerPacket: money(resolvedPrice),
           totalAmount: money(finalAmount),
           paymentMode: input.paymentMode ?? null,
@@ -535,8 +564,8 @@ export async function recordDeliveryOutcome(
           deliveryDate: input.deliveryDate,
           deliverySlot: input.deliverySlot ?? null,
           status: input.status,
-          scheduledQuantity: money(num(input.scheduledQuantity ?? 0)),
-          actualQuantity: finalQty > 0 ? money(finalQty) : '0',
+          scheduledQuantity: deliveryQuantity(num(input.scheduledQuantity ?? 0)),
+          actualQuantity: finalQty > 0 ? deliveryQuantity(finalQty) : '0',
           pricePerPacket: money(resolvedPrice),
           totalAmount: money(finalAmount),
           paymentMode: input.paymentMode ?? null,
@@ -594,19 +623,24 @@ export async function recordDeliveryOutcome(
             description: `${input.type} delivery ${input.deliveryDate}`,
             notes: input.notes ?? null,
             createdById: actorId,
-            items: deliveryItemsRows.map((r, i) => ({
-              description: r.productName,
-              productId: r.productId ?? undefined,
-              productName: r.productName,
-              variantLabel: r.variantLabel ?? undefined,
-              quantity: num(r.quantity),
-              unit: r.unit ?? undefined,
-              rate: num(r.unitPrice),
-              amount: num(r.amount),
-              referenceType: 'delivery',
-              referenceId: delivery.id,
-              sortOrder: i,
-            })),
+            items: deliveryItemsRows.map((r, i) => {
+              if (r.deliveredQuantity == null) {
+                throw new AppError('Delivered quantity is required for chargeable delivery items', 422);
+              }
+              return {
+                description: r.productName,
+                productId: r.productId ?? undefined,
+                productName: r.productName,
+                variantLabel: r.variantLabel ?? undefined,
+                quantity: num(r.deliveredQuantity),
+                unit: r.unit ?? undefined,
+                rate: num(r.unitPrice),
+                amount: num(r.amount),
+                referenceType: 'delivery',
+                referenceId: delivery.id,
+                sortOrder: i,
+              };
+            }),
           },
           t,
         );
@@ -614,8 +648,8 @@ export async function recordDeliveryOutcome(
         if (previousTxnId) {
           await t
             .update(transactions)
-            .set({ correctsTxnId: txn.id, updatedAt: new Date() })
-            .where(and(eq(transactions.id, previousTxnId), eq(transactions.tenantId, tenantId)));
+            .set({ correctsTxnId: previousTxnId, updatedAt: new Date() })
+            .where(and(eq(transactions.id, txn.id), eq(transactions.tenantId, tenantId)));
         }
         ledgerChanged = true;
       }
@@ -852,7 +886,21 @@ export async function correctDelivery(
       if (CHARGEABLE[newStatus] && qty <= 0) throw new AppError('Corrected delivery must contain a delivered quantity', 422);
     } else {
       if (existingItems.length > 1) throw new AppError('Supply corrected items for a multi-item delivery', 422);
-      scheduled = num(deliveryQuantity(scheduled));
+      if (existing.type === 'instant' && singleItem) {
+        const authoritativeScheduled = num(deliveryQuantity(num(singleItem.quantity)));
+        if (
+          input.scheduledQuantity != null &&
+          Math.abs(num(deliveryQuantity(input.scheduledQuantity)) - authoritativeScheduled) > 0.0001
+        ) {
+          throw new AppError(
+            'scheduledQuantity conflicts with the persisted delivery item quantity',
+            422,
+          );
+        }
+        scheduled = authoritativeScheduled;
+      } else {
+        scheduled = num(deliveryQuantity(scheduled));
+      }
       qty = num(deliveryQuantity(chargeableQty(newStatus, scheduled, input.actualQuantity ?? num(existing.actualQuantity))));
       amount = round2(qty * num(money(price)));
       if (singleItem) correctedItems.push({
@@ -1622,9 +1670,10 @@ export async function recordInstantDelivery(
         if (existingDelivery.type !== 'instant' || (input.customerId && existingDelivery.customerId !== input.customerId)) {
           throw new AppError('Delivery replay does not match requested resource', 409);
         }
+        const found = await findDeliveryWithItems(tenantId, existingDelivery.id, tx);
         return {
-          delivery: existingDelivery,
-          items: [],
+          delivery: found?.delivery ?? existingDelivery,
+          items: found?.items ?? [],
           transactionId: null,
           ledgerChanged: false,
           idempotentReplay: true,

@@ -1,43 +1,34 @@
 import { describe, expect, it } from 'vitest';
-import { lastDayOfMonth } from '../../shared/services/invoiceService.js';
-import { round2 } from '../../shared/utils/dateUtils.js';
+import {
+  buildProductSummary,
+  computeTotals,
+  lastDayOfMonth,
+  netPayable,
+} from '../../shared/services/invoiceService.js';
+import type { TransactionItem } from '../../shared/db/schema/index.js';
 
-// Mirrors the invoice net-amount-due formula in shared/services/invoiceService.ts:
-// netAmountDue = prev + charges - payments - orderCredits + adjustments - refunds
-// status = paid when netAmountDue <= 0 AND (totalPayments > 0 OR overpayment), else draft.
-function netAmountDue(parts: {
-  previousBalance: number;
-  totalCharges: number;
-  totalPayments: number;
-  orderCredits: number;
-  totalAdjustments: number;
-  totalRefunds?: number;
-}): number {
-  const { previousBalance, totalCharges, totalPayments, orderCredits, totalAdjustments, totalRefunds = 0 } = parts;
-  return round2(
-    previousBalance + totalCharges - totalPayments - orderCredits + totalAdjustments - totalRefunds,
-  );
+function makeTxnItem(overrides: Partial<TransactionItem>): TransactionItem {
+  return {
+    id: overrides.id ?? 'item-1',
+    transactionId: overrides.transactionId ?? 'txn-1',
+    description: overrides.description ?? 'Milk',
+    productId: overrides.productId ?? 'prod-1',
+    productName: overrides.productName ?? 'Cow Milk',
+    variantLabel: overrides.variantLabel ?? '1L',
+    quantity: overrides.quantity ?? '1.000',
+    unit: overrides.unit ?? 'L',
+    rate: overrides.rate ?? '70.00',
+    amount: overrides.amount ?? '70.00',
+    referenceType: overrides.referenceType ?? 'delivery',
+    referenceId: overrides.referenceId ?? 'del-1',
+    sortOrder: overrides.sortOrder ?? 0,
+  };
 }
 
-function invoiceStatus(net: number, totalPayments: number): string {
-  if (net <= 0 && (totalPayments > 0 || net < 0)) return 'paid';
-  return 'draft';
-}
-
-/**
- * getPreviousBalance logic: if prior invoice is paid, carry forward max(0, net)
- * so overpayment (net < 0) is NOT carried forward as a negative balance.
- * If prior invoice is outstanding (not paid), carry full net.
- */
-function getPreviousBalance(priorStatus: string, priorNet: number): number {
-  if (priorStatus === 'paid') return Math.max(0, priorNet);
-  return priorNet;
-}
-
-describe('invoice net amount due', () => {
-  it('full formula: prev + charges - payments - orderCredits + adjustments - refunds', () => {
+describe('invoiceService.netPayable', () => {
+  it('computes full formula: prev + charges - payments - orderCredits + adjustments - refunds', () => {
     expect(
-      netAmountDue({
+      netPayable({
         previousBalance: 500,
         totalCharges: 2000,
         totalPayments: 1200,
@@ -48,35 +39,35 @@ describe('invoice net amount due', () => {
     ).toBe(1250);
   });
 
-  it('refunds reduce amount due', () => {
+  it('reduces amount due for refunds and order credits', () => {
     expect(
-      netAmountDue({
+      netPayable({
         previousBalance: 0,
+        totalCharges: 1000,
+        totalPayments: 0,
+        orderCredits: 150,
+        totalAdjustments: 0,
+        totalRefunds: 200,
+      }),
+    ).toBe(650);
+  });
+
+  it('carries negative previousBalance (overpayment) forward as credit', () => {
+    expect(
+      netPayable({
+        previousBalance: -50,
         totalCharges: 1000,
         totalPayments: 0,
         orderCredits: 0,
         totalAdjustments: 0,
-        totalRefunds: 200,
+        totalRefunds: 0,
       }),
-    ).toBe(800);
+    ).toBe(950);
   });
 
-  it('full refund brings net to zero', () => {
+  it('rounds floating point arithmetic cleanly', () => {
     expect(
-      netAmountDue({
-        previousBalance: 0,
-        totalCharges: 500,
-        totalPayments: 0,
-        orderCredits: 0,
-        totalAdjustments: 0,
-        totalRefunds: 500,
-      }),
-    ).toBe(0);
-  });
-
-  it('floating point handled with round2', () => {
-    expect(
-      netAmountDue({
+      netPayable({
         previousBalance: 0,
         totalCharges: 33.33,
         totalPayments: 11.11,
@@ -86,53 +77,170 @@ describe('invoice net amount due', () => {
       }),
     ).toBe(22.22);
   });
+});
 
-  it('status=paid when netAmountDue = 0 and payment was made', () => {
-    expect(invoiceStatus(0, 1000)).toBe('paid');
+describe('invoiceService.computeTotals', () => {
+  it('buckets deliveries, orders, payments, adjustments, and refunds accurately', () => {
+    const totals = computeTotals([
+      { txnType: 'delivery', entryType: 'debit', amount: '70.00' },
+      { txnType: 'delivery', entryType: 'debit', amount: '35.00' },
+      { txnType: 'order', entryType: 'debit', amount: '200.00' },
+      { txnType: 'order', entryType: 'credit', amount: '50.00' },
+      { txnType: 'payment', entryType: 'credit', amount: '100.00' },
+      { txnType: 'payment', entryType: 'debit', amount: '20.00' },
+      { txnType: 'debit_adjustment', entryType: 'debit', amount: '15.00' },
+      { txnType: 'credit_adjustment', entryType: 'credit', amount: '5.00' },
+      { txnType: 'return_refund', entryType: 'credit', amount: '25.00' },
+    ]);
+    expect(totals).toEqual({
+      totalCharges: 305,
+      orderCredits: 50,
+      totalPayments: 80,
+      totalAdjustments: 10,
+      totalRefunds: 25,
+    });
+  });
+});
+
+describe('invoiceService.buildProductSummary', () => {
+  it('computes exact quantity, amount, and avgRate for partial (0.5 L) and extra (1.5 L) deliveries', () => {
+    const summary = buildProductSummary(
+      [
+        makeTxnItem({ id: '1', transactionId: 't1', quantity: '0.500', rate: '70.00', amount: '35.00' }),
+        makeTxnItem({ id: '2', transactionId: 't2', quantity: '1.500', rate: '70.00', amount: '105.00' }),
+      ],
+      0,
+    );
+    expect(summary).toHaveLength(1);
+    expect(summary[0]).toMatchObject({
+      productName: 'Cow Milk',
+      unit: 'L',
+      totalQuantity: '2.000',
+      avgRate: '70.00',
+      totalAmount: '140.00',
+      paidAmount: '0.00',
+      outstandingAmount: '140.00',
+    });
   });
 
-  it('status=paid when netAmountDue < 0 (overpayment)', () => {
-    expect(invoiceStatus(-10.5, 500)).toBe('paid');
+  it('preserves 3-decimal fractional quantities like 0.125 L', () => {
+    const summary = buildProductSummary(
+      [makeTxnItem({ id: '1', transactionId: 't1', quantity: '0.125', rate: '80.00', amount: '10.00' })],
+      0,
+    );
+    expect(summary[0]).toMatchObject({
+      totalQuantity: '0.125',
+      avgRate: '80.00',
+      totalAmount: '10.00',
+    });
   });
 
-  it('status=draft when netAmountDue > 0', () => {
-    expect(invoiceStatus(0.01, 0)).toBe('draft');
+  it('returns avgRate 0.00 when totalQuantity is zero', () => {
+    const summary = buildProductSummary(
+      [makeTxnItem({ id: '1', transactionId: 't1', quantity: '0.000', rate: '70.00', amount: '0.00' })],
+      0,
+    );
+    expect(summary[0]).toMatchObject({
+      totalQuantity: '0.000',
+      avgRate: '0.00',
+      totalAmount: '0.00',
+    });
   });
 
-  it('status=draft when netAmountDue = 0 but no payments (no-charge month)', () => {
-    expect(invoiceStatus(0, 0)).toBe('draft');
+  it('keeps different measurement units in separate summary rows', () => {
+    const summary = buildProductSummary(
+      [
+        makeTxnItem({ id: '1', transactionId: 't1', productId: 'p1', productName: 'Paneer', variantLabel: '', unit: 'kg', quantity: '1.000', amount: '400.00' }),
+        makeTxnItem({ id: '2', transactionId: 't2', productId: 'p1', productName: 'Paneer', variantLabel: '', unit: 'g', quantity: '250.000', amount: '100.00' }),
+      ],
+      0,
+    );
+    expect(summary).toHaveLength(2);
   });
 
-  it('previousBalance = 0 when prior invoice is paid (exact balance)', () => {
-    expect(getPreviousBalance('paid', 0)).toBe(0);
+  it('merges equivalent unit aliases into a single canonical summary row', () => {
+    const summary = buildProductSummary(
+      [
+        makeTxnItem({ id: '1', transactionId: 't1', productId: 'p1', productName: 'Cow Milk', variantLabel: '', unit: 'L', quantity: '1.000', rate: '60.00', amount: '60.00' }),
+        makeTxnItem({ id: '2', transactionId: 't2', productId: 'p1', productName: 'Cow Milk', variantLabel: '', unit: 'liters', quantity: '1.500', rate: '60.00', amount: '90.00' }),
+      ],
+      0,
+    );
+    expect(summary).toHaveLength(1);
+    expect(summary[0]).toMatchObject({
+      unit: 'L',
+      totalQuantity: '2.500',
+      totalAmount: '150.00',
+      avgRate: '60.00',
+    });
   });
 
-  it('previousBalance = 0 when prior invoice is paid but had overpayment', () => {
-    // Overpayment (net < 0) on a paid invoice must NOT carry forward as credit
-    expect(getPreviousBalance('paid', -50)).toBe(0);
+  it('allocates multi-product transaction settlements pro-rata without double counting', () => {
+    const settlements = new Map<string, number>([['multi-txn', 100]]);
+    const summary = buildProductSummary(
+      [
+        makeTxnItem({ id: '1', transactionId: 'multi-txn', productId: 'p1', productName: 'Milk', variantLabel: '1L', unit: 'L', quantity: '1.000', amount: '60.00' }),
+        makeTxnItem({ id: '2', transactionId: 'multi-txn', productId: 'p2', productName: 'Curd', variantLabel: '1kg', unit: 'kg', quantity: '1.000', amount: '140.00' }),
+      ],
+      100,
+      settlements,
+    );
+    const totalPaid = summary.reduce((s, r) => s + Number(r.paidAmount), 0);
+    expect(totalPaid).toBe(100);
+    const milk = summary.find((r) => r.productName === 'Milk')!;
+    const curd = summary.find((r) => r.productName === 'Curd')!;
+    expect(milk.paidAmount).toBe('30.00');
+    expect(milk.outstandingAmount).toBe('30.00');
+    expect(curd.paidAmount).toBe('70.00');
+    expect(curd.outstandingAmount).toBe('70.00');
   });
 
-  it('previousBalance = prior netAmountDue when prior invoice is outstanding', () => {
-    expect(getPreviousBalance('sent', 750.25)).toBe(750.25);
+  it('absorbs rounding residual on final line of multi-product settlement (3-way split of ₹10)', () => {
+    const settlements = new Map<string, number>([['split-3', 10]]);
+    const summary = buildProductSummary(
+      [
+        makeTxnItem({ id: '1', transactionId: 'split-3', productId: 'p1', productName: 'Item A', variantLabel: '', unit: 'L', quantity: '1.000', amount: '10.00' }),
+        makeTxnItem({ id: '2', transactionId: 'split-3', productId: 'p2', productName: 'Item B', variantLabel: '', unit: 'L', quantity: '1.000', amount: '10.00' }),
+        makeTxnItem({ id: '3', transactionId: 'split-3', productId: 'p3', productName: 'Item C', variantLabel: '', unit: 'L', quantity: '1.000', amount: '10.00' }),
+      ],
+      10,
+      settlements,
+    );
+    const totalPaid = Number(summary.reduce((s, r) => s + Number(r.paidAmount), 0).toFixed(2));
+    expect(totalPaid).toBe(10);
+    expect(summary.map((r) => r.paidAmount)).toEqual(['3.33', '3.33', '3.34']);
   });
 
-  it('previousBalance = prior netAmountDue when prior is partially_paid', () => {
-    expect(getPreviousBalance('partially_paid', 300)).toBe(300);
+  it('preserves 0.001 L, 0.125 L, 0.500 L, 1.000 L, and 1.500 L sum accurately', () => {
+    const summary = buildProductSummary(
+      [
+        makeTxnItem({ id: '1', transactionId: 't1', quantity: '0.001', rate: '100.00', amount: '0.10' }),
+        makeTxnItem({ id: '2', transactionId: 't2', quantity: '0.125', rate: '100.00', amount: '12.50' }),
+        makeTxnItem({ id: '3', transactionId: 't3', quantity: '0.500', rate: '100.00', amount: '50.00' }),
+        makeTxnItem({ id: '4', transactionId: 't4', quantity: '1.000', rate: '100.00', amount: '100.00' }),
+        makeTxnItem({ id: '5', transactionId: 't5', quantity: '1.500', rate: '100.00', amount: '150.00' }),
+      ],
+      0,
+    );
+    expect(summary[0]).toMatchObject({
+      totalQuantity: '3.126',
+      totalAmount: '312.60',
+      avgRate: '100.00',
+    });
   });
 
-  it('fresh customer with no prior invoice: previousBalance = 0', () => {
-    // null prior → 0
-    const prev = 0; // getPreviousBalance returns 0 when no prior invoice
-    expect(
-      netAmountDue({ previousBalance: prev, totalCharges: 1000, totalPayments: 1000, orderCredits: 0, totalAdjustments: 0 }),
-    ).toBe(0);
-  });
-
-  it('outstanding balance compounds across months', () => {
-    const prev = getPreviousBalance('sent', 500);
-    expect(
-      netAmountDue({ previousBalance: prev, totalCharges: 1000, totalPayments: 0, orderCredits: 0, totalAdjustments: 0 }),
-    ).toBe(1500);
+  it('handles zero-value transaction with settlement map entry without NaN', () => {
+    const settlements = new Map<string, number>([['zero-txn', 50]]);
+    const summary = buildProductSummary(
+      [makeTxnItem({ id: '1', transactionId: 'zero-txn', quantity: '0.000', rate: '0.00', amount: '0.00' })],
+      50,
+      settlements,
+    );
+    expect(summary[0]).toMatchObject({
+      paidAmount: '0.00',
+      outstandingAmount: '0.00',
+      avgRate: '0.00',
+    });
   });
 });
 

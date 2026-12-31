@@ -254,6 +254,23 @@ export async function insertSummary(invoiceId: string, rows: InvoiceSummaryInput
     .returning();
 }
 
+export async function replaceLineItemsAndSummary(
+  invoiceId: string,
+  items: InvoiceLineItemInput[],
+  summary: InvoiceSummaryInput[],
+  tx: DBOrTx,
+) {
+  const writer = tx as DrizzleTx;
+  await writer.delete(invoiceLineItems).where(eq(invoiceLineItems.invoiceId, invoiceId));
+  await writer.delete(invoiceProductSummary).where(eq(invoiceProductSummary.invoiceId, invoiceId));
+  if (items.length > 0) {
+    await writer.insert(invoiceLineItems).values(items.map((i) => ({ ...i, invoiceId })));
+  }
+  if (summary.length > 0) {
+    await writer.insert(invoiceProductSummary).values(summary.map((r) => ({ ...r, invoiceId })));
+  }
+}
+
 export async function findLineItems(invoiceId: string, dbOrTx: DBOrTx = db) {
   return (dbOrTx as typeof db)
     .select()
